@@ -1778,7 +1778,30 @@
               <item row="1" column="1" colspan="3">
                <widget class="QComboBox" name="protonVersionCombo"/>
               </item>
+              <item row="2" column="0" colspan="4">
+               <widget class="QCheckBox" name="allowUnsupportedProtonCheckBox">
+                <property name="text">
+                 <string>Allow any Proton version (unsupported)</string>
+                </property>
+                <property name="toolTip">
+                 <string>Fluorine supports Proton 11 and newer. Enable this to pick older versions, but no support is provided for them.</string>
+                </property>
+               </widget>
+              </item>
               <item row="3" column="0" colspan="4">
+               <widget class="QCheckBox" name="linkSteamSaveDataCheckBox">
+                <property name="text">
+                 <string>Link save data from existing Steam prefixes</string>
+                </property>
+                <property name="toolTip">
+                 <string>When creating the prefix, symlink game save folders from your Steam prefixes into Fluorine's prefix instead of leaving it empty. Turn off to move saves by hand.</string>
+                </property>
+                <property name="checked">
+                 <bool>true</bool>
+                </property>
+               </widget>
+              </item>
+              <item row="4" column="0" colspan="4">
                <widget class="QPushButton" name="createPrefixButton">
                 <property name="text">
                  <string>Set up now</string>
@@ -1788,7 +1811,7 @@
                 </property>
                </widget>
               </item>
-              <item row="4" column="0" colspan="4">
+              <item row="5" column="0" colspan="4">
                <widget class="QLabel" name="runtimeSetupNote">
                 <property name="wordWrap">
                  <bool>true</bool>
@@ -1878,6 +1901,41 @@
                </widget>
               </item>
               <item>
+               <widget class="QGroupBox" name="steamShaderCacheGroup">
+                <layout class="QVBoxLayout" name="steamShaderCacheGroupLayout">
+                 <item>
+                  <widget class="QCheckBox" name="useSteamShaderCacheCheckBox">
+                   <property name="text">
+                    <string>Use Steam's shader cache for Steam games</string>
+                   </property>
+                   <property name="toolTip">
+                    <string>Games installed through Steam load the shaders Steam has already compiled or downloaded for them, and add new ones to the same place. Games from other stores are not affected. Takes effect on the next launch.</string>
+                   </property>
+                   <property name="checked">
+                    <bool>true</bool>
+                   </property>
+                  </widget>
+                 </item>
+                 <item>
+                  <widget class="QCheckBox" name="recordSteamPipelinesCheckBox">
+                   <property name="text">
+                    <string>Let Steam pre-compile the shaders my games use</string>
+                   </property>
+                   <property name="toolTip">
+                    <string>Records the shaders a Steam game creates, including ones added by mods, so Steam can compile them in the background for the next launch. Needs Steam's Shader Pre-Caching turned on and the option above. Takes effect on the next launch.</string>
+                   </property>
+                   <property name="checked">
+                    <bool>true</bool>
+                   </property>
+                  </widget>
+                 </item>
+                </layout>
+                <property name="title">
+                 <string>Shader cache</string>
+                </property>
+               </widget>
+              </item>
+              <item>
                <widget class="QWidget" name="experimentalFilesystemGroup">
                 <layout class="QVBoxLayout" name="experimentalFilesystemGroupLayout">
                  <item>
@@ -1917,6 +1975,36 @@
                    </property>
                    <property name="toolTip">
                     <string>Allow other users, including root, to access this library setup's FUSE mounts, subject to file permissions. Applies to the next mount. If needed, enabling this option offers to configure /etc/fuse.conf using administrator authentication. Disabled by default. Does not affect USVFS launches.</string>
+                   </property>
+                  </widget>
+                 </item>
+                 <item>
+                  <widget class="QCheckBox" name="fuseCaseInsensitiveHintCheckBox">
+                   <property name="text">
+                    <string>Tell Wine the mod filesystem is case-insensitive (faster)</string>
+                   </property>
+                   <property name="toolTip">
+                    <string>Wine scans a whole directory in userspace every time a file name is not found with exact case. The mod filesystem already matches names case-insensitively, so that scan can never find anything. With this on, the filesystem says so and Wine skips the scan, which makes missing-file probes several times faster in large directories. Applies to the next mount. Turn it off only to test whether a file lookup problem comes from this. Does not affect USVFS launches.</string>
+                   </property>
+                  </widget>
+                 </item>
+                 <item>
+                  <widget class="QCheckBox" name="fuseIoUringCheckBox">
+                   <property name="text">
+                    <string>Use io_uring for the mod filesystem (experimental)</string>
+                   </property>
+                   <property name="toolTip">
+                    <string>Carries FUSE requests over io_uring instead of /dev/fuse. Measured gains are mostly for many small files read in parallel; large sequential reads can be slightly slower. Requires the kernel parameter fuse.enable_uring=Y (kernel 6.14 or newer); enabling this option offers to set it using administrator authentication, and the setting lasts until reboot unless made permanent. Without it, the normal transport is used. Applies to the next mount. Does not affect USVFS launches.</string>
+                   </property>
+                  </widget>
+                 </item>
+                 <item>
+                  <widget class="QCheckBox" name="fusePassthroughCheckBox">
+                   <property name="text">
+                    <string>Kernel passthrough for large files (needs one-time admin setup)</string>
+                   </property>
+                   <property name="toolTip">
+                    <string>Large read-only files such as BA2 archives are read by the kernel straight from the real file instead of through Fluorine, which roughly triples streaming speed in tests. The kernel only allows this for a process with administrator rights, so enabling it offers a one-time authenticated install of a small helper program. Only that helper holds the extra permission; Fluorine does not. Files that cannot use it fall back to normal reads. Applies to the next mount. Does not affect USVFS launches.</string>
                    </property>
                   </widget>
                  </item>

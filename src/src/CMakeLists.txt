@@ -114,6 +114,8 @@ list(APPEND ORGANIZER_SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/clf3collectionhost.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/clf3installertabs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/clf3momwpage.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/openmwsettings.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/openmwsettingstab.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/clf3momwinstalldialog.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/nexuswebauth.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/installprogressview.cpp
@@ -160,6 +162,8 @@ list(APPEND ORGANIZER_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/clf3collectionhost.h
     ${CMAKE_CURRENT_SOURCE_DIR}/clf3installertabs.h
     ${CMAKE_CURRENT_SOURCE_DIR}/clf3momwpage.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/openmwsettings.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/openmwsettingstab.h
     ${CMAKE_CURRENT_SOURCE_DIR}/clf3momwinstalldialog.h
     ${CMAKE_CURRENT_SOURCE_DIR}/nexuswebauth.h
     ${CMAKE_CURRENT_SOURCE_DIR}/clf3collectiondialog.h
@@ -228,6 +232,7 @@ if(FLUORINE_MINGW_CXX AND FLUORINE_USVFS_RUNTIME_AVAILABLE)
         COMMAND ${CMAKE_COMMAND} -E make_directory "${FLUORINE_USVFS_OUTPUT_DIR}"
         COMMAND "${FLUORINE_MINGW_CXX}"
                 -std=c++20 -O2 -static -static-libgcc -static-libstdc++ -municode
+                -mwindows
                 "${CMAKE_SOURCE_DIR}/tools/usvfs-launcher/main.cpp"
                 -o "${FLUORINE_USVFS_HELPER}"
         DEPENDS "${CMAKE_SOURCE_DIR}/tools/usvfs-launcher/main.cpp"

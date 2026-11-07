@@ -4,6 +4,7 @@
 #include "fluorinepaths.h"
 #include "fusemountoptions.h"
 #include "fusepermissions.h"
+#include "vfs/fusepassthrough.h"
 #include "prefixsetupdialog.h"
 #include "ui_settingsdialog.h"
 #include "vfsbackend.h"
@@ -17,6 +18,7 @@
 #include <atomic>
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDialog>
 #include <QDir>
@@ -44,6 +46,11 @@ namespace
 {
 std::atomic<ProtonSettingsTab*> g_activeInstallTab = nullptr;
 
+constexpr auto kAllowUnsupportedProtonSetting = "fluorine/allow_unsupported_proton";
+constexpr auto kLinkSteamSaveDataSetting      = "fluorine/link_steam_save_data";
+constexpr auto kUseSteamShaderCacheSetting    = "fluorine/use_steam_shader_cache";
+constexpr auto kRecordSteamPipelinesSetting   = "fluorine/record_steam_pipelines";
+
 QString defaultPrefixLocation()
 {
   return fluorineDataDir() + "/Prefix";
@@ -70,6 +77,14 @@ ProtonSettingsTab::ProtonSettingsTab(Settings& s, SettingsDialog& d)
 
   ui->disableVfsCacheCheckBox->setChecked(
       QSettings().value("fluorine/disable_vfs_cache", false).toBool());
+  ui->useSteamShaderCacheCheckBox->setChecked(
+      QSettings().value(kUseSteamShaderCacheSetting, true).toBool());
+  ui->recordSteamPipelinesCheckBox->setChecked(
+      QSettings().value(kRecordSteamPipelinesSetting, true).toBool());
+  ui->recordSteamPipelinesCheckBox->setEnabled(
+      ui->useSteamShaderCacheCheckBox->isChecked());
+  QObject::connect(ui->useSteamShaderCacheCheckBox, &QCheckBox::toggled,
+                   ui->recordSteamPipelinesCheckBox, &QWidget::setEnabled);
 
   ui->vfsBackendComboBox->addItem(tr("FUSE (default)"),
                                   vfsBackendSettingValue(VfsBackend::Fuse));
@@ -81,6 +96,16 @@ ProtonSettingsTab::ProtonSettingsTab(Settings& s, SettingsDialog& d)
       instanceSettings.value(kFuseAllowOtherSetting, false).toBool());
   QObject::connect(ui->fuseAllowOtherCheckBox, &QCheckBox::clicked, this,
                    &ProtonSettingsTab::onFuseAllowOtherClicked);
+  ui->fuseCaseInsensitiveHintCheckBox->setChecked(
+      instanceSettings.value(kFuseCaseInsensitiveHintSetting, true).toBool());
+  ui->fuseIoUringCheckBox->setChecked(
+      instanceSettings.value(kFuseIoUringSetting, false).toBool());
+  QObject::connect(ui->fuseIoUringCheckBox, &QCheckBox::clicked, this,
+                   &ProtonSettingsTab::onFuseIoUringClicked);
+  ui->fusePassthroughCheckBox->setChecked(
+      instanceSettings.value(kFusePassthroughSetting, false).toBool());
+  QObject::connect(ui->fusePassthroughCheckBox, &QCheckBox::clicked, this,
+                   &ProtonSettingsTab::onFusePassthroughClicked);
   const QString configuredBackend =
       instanceSettings.value(kVfsBackendSetting, QStringLiteral("fuse"))
           .toString();
@@ -91,6 +116,13 @@ ProtonSettingsTab::ProtonSettingsTab(Settings& s, SettingsDialog& d)
       instanceSettings.value(kUsvfsExactQueryExhaustionSetting, false).toBool());
   ui->usvfsSharedContextCheckBox->setChecked(
       instanceSettings.value(kUsvfsSharedContextSetting, false).toBool());
+
+  ui->linkSteamSaveDataCheckBox->setChecked(
+      QSettings().value(kLinkSteamSaveDataSetting, true).toBool());
+  ui->allowUnsupportedProtonCheckBox->setChecked(
+      QSettings().value(kAllowUnsupportedProtonSetting, false).toBool());
+  QObject::connect(ui->allowUnsupportedProtonCheckBox, &QCheckBox::clicked, this,
+                   &ProtonSettingsTab::onAllowUnsupportedProtonClicked);
 
   populateProtons();
 
@@ -144,12 +176,26 @@ void ProtonSettingsTab::update()
                               "Check that its configuration folder is writable."));
     }
   }
+  QSettings().setValue(kLinkSteamSaveDataSetting,
+                       ui->linkSteamSaveDataCheckBox->isChecked());
+  QSettings().setValue(kAllowUnsupportedProtonSetting,
+                       ui->allowUnsupportedProtonCheckBox->isChecked());
   QSettings().setValue("fluorine/launch_wrapper", ui->launchWrapperEdit->text());
+  QSettings().setValue(kUseSteamShaderCacheSetting,
+                       ui->useSteamShaderCacheCheckBox->isChecked());
+  QSettings().setValue(kRecordSteamPipelinesSetting,
+                       ui->recordSteamPipelinesCheckBox->isChecked());
   QSettings().setValue("fluorine/disable_vfs_cache",
                        ui->disableVfsCacheCheckBox->isChecked());
   QSettings instanceSettings(settings().filename(), QSettings::IniFormat);
   instanceSettings.setValue(kFuseAllowOtherSetting,
                             ui->fuseAllowOtherCheckBox->isChecked());
+  instanceSettings.setValue(kFuseCaseInsensitiveHintSetting,
+                            ui->fuseCaseInsensitiveHintCheckBox->isChecked());
+  instanceSettings.setValue(kFuseIoUringSetting,
+                            ui->fuseIoUringCheckBox->isChecked());
+  instanceSettings.setValue(kFusePassthroughSetting,
+                            ui->fusePassthroughCheckBox->isChecked());
   instanceSettings.setValue(kVfsBackendSetting,
                             ui->vfsBackendComboBox->currentData().toString());
   instanceSettings.setValue(kUsvfsExactQueryExhaustionSetting,
@@ -270,13 +316,213 @@ void ProtonSettingsTab::onFuseAllowOtherClicked(bool checked)
   }
 }
 
+void ProtonSettingsTab::onFuseIoUringClicked(bool checked)
+{
+  if (!checked) {
+    return;
+  }
+
+  const auto uncheck = [this] {
+    const QSignalBlocker blocker(ui->fuseIoUringCheckBox);
+    ui->fuseIoUringCheckBox->setChecked(false);
+  };
+
+  const QString parameter = QString::fromLatin1(kFuseIoUringKernelParameter);
+  if (!QFileInfo::exists(parameter)) {
+    QMessageBox::warning(
+        parentWidget(), tr("io_uring Not Available"),
+        tr("This kernel does not provide FUSE over io_uring (%1 is missing). "
+           "It needs Linux 6.14 or newer built with FUSE_IO_URING.")
+            .arg(parameter));
+    uncheck();
+    return;
+  }
+  if (fuseIoUringKernelEnabled()) {
+    return;
+  }
+
+  const auto answer = QMessageBox::question(
+      parentWidget(), tr("Enable FUSE over io_uring"),
+      tr("The kernel parameter fuse.enable_uring is off, so this option would "
+         "have no effect.\n\nFluorine can turn it on now. This is a system-wide "
+         "kernel setting that your desktop asks administrator authentication "
+         "for. It lasts until the next reboot; to keep it, add the line\n"
+         "w /sys/module/fuse/parameters/enable_uring - - - - Y\n"
+         "to a file in /etc/tmpfiles.d/, or boot with fuse.enable_uring=1.\n\n"
+         "Continue?"),
+      QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+  if (answer != QMessageBox::Yes) {
+    uncheck();
+    return;
+  }
+
+  // Host tools only, never an executable from the app bundle or user PATH.
+  const QStringList systemPaths{QStringLiteral("/usr/bin"), QStringLiteral("/bin"),
+                                QStringLiteral("/run/wrappers/bin"),
+                                QStringLiteral("/run/current-system/sw/bin")};
+  const QString pkexec = QStandardPaths::findExecutable("pkexec", systemPaths);
+  const QString tee    = QStandardPaths::findExecutable("tee", systemPaths);
+  QString failure;
+  if (pkexec.isEmpty() || tee.isEmpty()) {
+    failure = tr("Administrator authentication tools are unavailable. Install "
+                 "polkit and a desktop authentication agent, or run: "
+                 "echo Y | sudo tee %1")
+                  .arg(parameter);
+  } else {
+    // No shell: tee writes one fixed value to one fixed kernel parameter.
+    QProcess process;
+    process.start(pkexec, {QStringLiteral("--disable-internal-agent"), tee,
+                           QStringLiteral("--"), parameter});
+    if (process.waitForStarted()) {
+      process.write("Y\n");
+      process.closeWriteChannel();
+      if (!process.waitForFinished(120000)) {
+        process.kill();
+        process.waitForFinished(2000);
+        failure = tr("Administrator authentication timed out.");
+      }
+    }
+    const bool cancelled = process.exitStatus() == QProcess::NormalExit &&
+                           process.exitCode() == 126;
+    if (failure.isEmpty() && cancelled) {
+      uncheck();
+      return;
+    }
+    if (failure.isEmpty() && !fuseIoUringKernelEnabled()) {
+      const QString details =
+          QString::fromLocal8Bit(process.readAllStandardError()).trimmed();
+      failure = details.isEmpty() ? process.errorString() : details;
+    }
+  }
+
+  if (!failure.isEmpty()) {
+    uncheck();
+    QMessageBox::warning(
+        parentWidget(), tr("io_uring Not Enabled"),
+        tr("Fluorine could not enable fuse.enable_uring. The option has been "
+           "left off.\n\n%1")
+            .arg(failure));
+  }
+}
+
+void ProtonSettingsTab::onFusePassthroughClicked(bool checked)
+{
+  if (!checked) {
+    return;
+  }
+
+  const auto uncheck = [this] {
+    const QSignalBlocker blocker(ui->fusePassthroughCheckBox);
+    ui->fusePassthroughCheckBox->setChecked(false);
+  };
+
+  const QString installed = QString::fromLatin1(fusepassthrough::kInstalledHelperPath);
+  const QString bundled =
+      QCoreApplication::applicationDirPath() + QStringLiteral("/fluorine-fuse-helper");
+  if (!QFileInfo::exists(bundled)) {
+    QMessageBox::warning(parentWidget(), tr("Passthrough Not Available"),
+                         tr("This Fluorine build does not include the passthrough "
+                            "helper (%1 is missing).")
+                             .arg(bundled));
+    uncheck();
+    return;
+  }
+  if (fusepassthrough::helperStatus(installed.toStdString(),
+                                    bundled.toStdString()) ==
+      fusepassthrough::HelperStatus::Ready) {
+    return;
+  }
+
+  QFile helperFile(bundled);
+  if (!helperFile.open(QIODevice::ReadOnly)) {
+    QMessageBox::warning(parentWidget(), tr("Passthrough Not Enabled"),
+                         tr("Fluorine could not read %1.").arg(bundled));
+    uncheck();
+    return;
+  }
+  const QString digest = QString::fromLatin1(
+      QCryptographicHash::hash(helperFile.readAll(), QCryptographicHash::Sha256)
+          .toHex());
+  helperFile.close();
+
+  const auto answer = QMessageBox::question(
+      parentWidget(), tr("Install Passthrough Helper"),
+      tr("Kernel passthrough needs a small helper program with the "
+         "CAP_SYS_ADMIN permission. Fluorine itself never gets it.\n\n"
+         "Your desktop will ask for administrator authentication to copy the "
+         "helper to %1 (owned by root, so other programs cannot alter it) and "
+         "grant it that permission. The copy is checked against this SHA-256 "
+         "before it is enabled:\n%2\n\n"
+         "Updating Fluorine with a new helper asks for this once more. "
+         "Continue?")
+          .arg(installed, digest),
+      QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel);
+  if (answer != QMessageBox::Yes) {
+    uncheck();
+    return;
+  }
+
+  // Host tools only, never an executable from the app bundle or user PATH.
+  const QStringList systemPaths{QStringLiteral("/usr/bin"), QStringLiteral("/bin"),
+                                QStringLiteral("/run/wrappers/bin"),
+                                QStringLiteral("/run/current-system/sw/bin")};
+  const QString pkexec = QStandardPaths::findExecutable("pkexec", systemPaths);
+  const QString sh     = QStandardPaths::findExecutable("sh", systemPaths);
+  QString failure;
+  if (pkexec.isEmpty() || sh.isEmpty() ||
+      QStandardPaths::findExecutable("setcap", systemPaths).isEmpty() ||
+      QStandardPaths::findExecutable("sha256sum", systemPaths).isEmpty()) {
+    failure = tr("Administrator authentication tools are unavailable. Install "
+                 "polkit, libcap (setcap) and coreutils, then try again.");
+  } else {
+    // Fixed script; the paths and digest arrive as positional parameters, never
+    // interpolated. The copy is verified after it is root-owned, so the bundled
+    // file cannot be swapped between the prompt and the install.
+    static const char kScript[] =
+        "set -e; dst=\"$2\"; trap 'rm -f \"$dst.new\"' EXIT; "
+        "install -D -m 0755 -o root -g root \"$1\" \"$dst.new\"; "
+        "echo \"$3  $dst.new\" | sha256sum -c --status; "
+        "setcap cap_sys_admin+ep \"$dst.new\"; mv -f \"$dst.new\" \"$dst\"";
+    QProcess process;
+    process.start(pkexec, {QStringLiteral("--disable-internal-agent"), sh,
+                           QStringLiteral("-c"), QString::fromLatin1(kScript),
+                           QStringLiteral("fluorine-fuse-helper-setup"), bundled,
+                           installed, digest});
+    if (!process.waitForStarted() || !process.waitForFinished(120000)) {
+      process.kill();
+      process.waitForFinished(2000);
+      failure = tr("Administrator authentication timed out.");
+    } else if (process.exitStatus() == QProcess::NormalExit &&
+               process.exitCode() == 126) {
+      uncheck();  // authentication dismissed
+      return;
+    } else if (fusepassthrough::helperStatus(installed.toStdString(),
+                                             bundled.toStdString()) !=
+               fusepassthrough::HelperStatus::Ready) {
+      const QString details =
+          QString::fromLocal8Bit(process.readAllStandardError()).trimmed();
+      failure = details.isEmpty() ? process.errorString() : details;
+    }
+  }
+
+  if (!failure.isEmpty()) {
+    uncheck();
+    QMessageBox::warning(
+        parentWidget(), tr("Passthrough Not Enabled"),
+        tr("Fluorine could not install the helper. The option has been left "
+           "off.\n\n%1")
+            .arg(failure));
+  }
+}
+
 void ProtonSettingsTab::populateProtons()
 {
   const QSignalBlocker blocker(ui->protonVersionCombo);
   ui->runtimeSetupNote->setText(tr("Proton is shared across your library."));
   ui->protonVersionCombo->clear();
 
-  const auto protonList = findSteamProtons();
+  const auto protonList =
+      findSteamProtons(ui->allowUnsupportedProtonCheckBox->isChecked());
 
   for (int i = 0; i < protonList.size(); ++i) {
     const SteamProtonInfo& proton = protonList[i];
@@ -307,6 +553,50 @@ void ProtonSettingsTab::populateProtons()
       ui->runtimeSetupNote->setText(
           tr("The saved Proton version is unavailable. Choose a replacement and select Save."));
     }
+  }
+
+  SteamProtonInfo selected;
+  selected.name = ui->protonVersionCombo->currentText().trimmed();
+  if (!selected.name.isEmpty() && !isSupportedProton(selected)) {
+    ui->runtimeSetupNote->setText(
+        tr("This Proton version is unsupported. Fluorine requires Proton %1 or "
+           "newer and provides no support for older versions.")
+            .arg(kMinimumSupportedProtonMajor));
+  }
+}
+
+void ProtonSettingsTab::onAllowUnsupportedProtonClicked(bool checked)
+{
+  if (checked) {
+    QMessageBox box(QMessageBox::Warning, tr("Unsupported Proton Versions"),
+                    tr("Fluorine requires Proton %1 or newer. Older versions can "
+                       "break audio, prefix setup and other features.\n\n"
+                       "If you pick one, no support will be provided for any "
+                       "problem unless you first switch to a supported version and "
+                       "the problem still occurs.\n\n"
+                       "Do you read and understand this, and want to continue?")
+                        .arg(kMinimumSupportedProtonMajor),
+                    QMessageBox::NoButton, parentWidget());
+    QPushButton* accept =
+        box.addButton(tr("I Understand"), QMessageBox::AcceptRole);
+    QPushButton* cancel = box.addButton(QMessageBox::Cancel);
+    box.setDefaultButton(cancel);
+    box.exec();
+
+    if (box.clickedButton() != accept) {
+      ui->allowUnsupportedProtonCheckBox->setChecked(false);
+      return;
+    }
+  }
+
+  // Keep the current selection across the list change when it is still offered.
+  const QString currentPath =
+      ui->protonVersionCombo->currentData(Qt::UserRole + 1).toString();
+  populateProtons();
+  if (const int idx =
+          ui->protonVersionCombo->findData(currentPath, Qt::UserRole + 1);
+      idx >= 0) {
+    ui->protonVersionCombo->setCurrentIndex(idx);
   }
 }
 

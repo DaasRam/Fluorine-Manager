@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <climits>
 #include <cstdint>
@@ -285,6 +286,12 @@ void maybeLogCounters(Mo2FsContext* ctx)
                    ctx->opendir_count.load(std::memory_order_relaxed)),
                static_cast<unsigned long long>(
                    ctx->releasedir_count.load(std::memory_order_relaxed)));
+  std::fprintf(stderr, "[VFS] passthrough active=%d opens=%llu fallbacks=%llu\n",
+               ctx->passthrough_active.load(std::memory_order_relaxed) ? 1 : 0,
+               static_cast<unsigned long long>(
+                   ctx->passthrough_opens.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(
+                   ctx->passthrough_fallbacks.load(std::memory_order_relaxed)));
   std::fprintf(stderr,
                "[VFS] io bytes_read=%llu bytes_written=%llu cow_writes=%llu\n",
                static_cast<unsigned long long>(
@@ -1857,6 +1864,22 @@ void mo2_init(void* userdata, struct fuse_conn_info* conn)
   }
 
   // Splice: reduce kernel↔userspace data copies for reads and writes.
+  if (ctx != nullptr && ctx->passthrough != nullptr) {
+    // Passthrough needs both the kernel capability and a running helper; either
+    // missing leaves every read on the normal userspace path.
+    const bool capable = fuseHasFeature(conn, FUSE_CAP_PASSTHROUGH);
+    if (capable && ctx->session != nullptr &&
+        ctx->passthrough->start(ctx->passthrough_helper_path,
+                                fuse_session_fd(ctx->session))) {
+      fuseRequestFeature(conn, FUSE_CAP_PASSTHROUGH);
+      ctx->passthrough_active.store(true, std::memory_order_release);
+    } else {
+      std::fprintf(stderr,
+                   "[VFS] passthrough unavailable (kernel_capable=%d); using "
+                   "normal reads\n",
+                   capable ? 1 : 0);
+    }
+  }
   if (fuseHasFeature(conn, FUSE_CAP_SPLICE_WRITE)) {
     fuseRequestFeature(conn, FUSE_CAP_SPLICE_WRITE);
   }
@@ -1923,10 +1946,13 @@ void mo2_init(void* userdata, struct fuse_conn_info* conn)
                conn->want, conn->max_write, conn->max_read);
   std::fprintf(stderr,
                "[VFS] feature_gates: no_opendir_disabled=%d "
-               "readdirplus_enabled=%d zero_file_flags=%d\n",
+               "readdirplus_enabled=%d zero_file_flags=%d "
+               "case_insensitive_hint=%d io_uring=%d\n",
                ctx->disable_no_opendir ? 1 : 0,
                ctx->readdirplus_enabled ? 1 : 0,
-               ctx->zero_file_flags ? 1 : 0);
+               ctx->zero_file_flags ? 1 : 0,
+               ctx->advertise_case_insensitive ? 1 : 0,
+               fuseHasFeature(conn, FUSE_CAP_OVER_IO_URING) ? 1 : 0);
 }
 
 void mo2_lookup(fuse_req_t req, fuse_ino_t parent, const char* name)
@@ -2359,6 +2385,112 @@ void mo2_readdirplus(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off,
   fuse_reply_buf(req, buf.data(), used);
 }
 
+// FLUORINE_VFS_PASSTHROUGH_EXTS limits passthrough to the listed extensions for
+// diagnosis; by default every large read-only file is eligible.
+static bool passthroughExtensionAllowed(const Mo2FsContext* ctx,
+                                        const std::string& path)
+{
+  const auto dot = path.find_last_of('.');
+  std::string ext =
+      dot == std::string::npos ? std::string() : path.substr(dot + 1);
+  for (auto& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+  if (ctx->passthrough_extensions.empty()) {
+    return true;
+  }
+  for (const auto& allowed : ctx->passthrough_extensions) {
+    if (allowed == ext) return true;
+  }
+  return false;
+}
+
+// Registers the real file behind a read-only open with the kernel through the
+// privileged helper. Returns the backing id, or 0 to use the normal read path
+// (nothing is wrong in that case; passthrough is only an optimization).
+static int openPassthroughBacking(Mo2FsContext* ctx, const std::string& realPath,
+                           bool isBacking, uint64_t expectedSize)
+{
+  const int fd = (isBacking && ctx->backing_dir_fd >= 0)
+                     ? openat(ctx->backing_dir_fd, realPath.c_str(),
+                              O_RDONLY | O_CLOEXEC)
+                     : open(realPath.c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return 0;
+  }
+
+  // The kernel will serve sizes and data from this file, so it must be the
+  // plain regular file the index describes.
+  struct stat st;
+  int id = 0;
+  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+      static_cast<uint64_t>(st.st_size) == expectedSize) {
+    const int result = ctx->passthrough->open(fd);
+    if (result > 0) {
+      id = result;
+      ctx->passthrough_opens.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      ctx->passthrough_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    }
+  } else {
+    ctx->passthrough_fallbacks.fetch_add(1, std::memory_order_relaxed);
+  }
+  close(fd);
+  return id;
+}
+
+static bool passthroughEligible(const Mo2FsContext* ctx, const std::string& path,
+                                uint64_t size)
+{
+  return ctx->passthrough_active.load(std::memory_order_acquire) &&
+         !ctx->cache_disabled && size >= ctx->passthrough_min_size &&
+         passthroughExtensionAllowed(ctx, path);
+}
+
+// Records an open of an eligible inode and returns the backing id to use, or 0
+// for a normal open. Read-only opens share the inode's backing id; a writer,
+// or any open while a normal open is alive, must stay normal because the
+// kernel rejects mixing the two modes on one inode.
+static int acquirePassthroughOpen(Mo2FsContext* ctx, uint64_t ino, bool writable,
+                                  const std::string& realPath, bool isBacking,
+                                  uint64_t size)
+{
+  std::scoped_lock lock(ctx->passthrough_mutex);
+  auto& state = ctx->passthrough_inodes[ino];
+  if (!writable && state.normal_refs == 0) {
+    if (state.passthrough_refs > 0) {
+      ++state.passthrough_refs;
+      return state.backing_id;
+    }
+    const int id = openPassthroughBacking(ctx, realPath, isBacking, size);
+    if (id > 0) {
+      state.backing_id        = id;
+      state.passthrough_refs = 1;
+      return id;
+    }
+  }
+  ++state.normal_refs;
+  return 0;
+}
+
+static void releasePassthroughOpen(Mo2FsContext* ctx, uint64_t ino, int backingId)
+{
+  std::scoped_lock lock(ctx->passthrough_mutex);
+  const auto it = ctx->passthrough_inodes.find(ino);
+  if (it == ctx->passthrough_inodes.end()) return;
+  auto& state = it->second;
+  if (backingId > 0) {
+    if (state.passthrough_refs > 0 && --state.passthrough_refs == 0) {
+      if (ctx->passthrough != nullptr) ctx->passthrough->close(state.backing_id);
+      state.backing_id = 0;
+    }
+  } else if (state.normal_refs > 0) {
+    --state.normal_refs;
+  }
+  if (state.passthrough_refs == 0 && state.normal_refs == 0) {
+    ctx->passthrough_inodes.erase(it);
+  }
+}
+
 void mo2_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info* fi)
 {
   Mo2FsContext* ctx = getContext(req);
@@ -2423,6 +2555,7 @@ void mo2_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info* fi)
   // first read and retain a bounded LRU set. Wine probes many files it never
   // reads, while streamed files still get splice-friendly retained fds.
   int fd = -1;
+  int backingId = 0;
 
   if (writable) {
     if (tracePath) {
@@ -2549,6 +2682,19 @@ void mo2_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info* fi)
     fd = -1;
   }
 
+  // Large archives and videos are streamed; let the kernel read the real file
+  // directly instead of bouncing every read through this process.
+  const bool passthroughTracked = passthroughEligible(ctx, path, snap.size);
+  if (passthroughTracked) {
+    backingId = acquirePassthroughOpen(ctx, ino, writable, realPath, isBacking,
+                                       snap.size);
+    if (ctx->passthrough_trace) {
+      std::fprintf(stderr, "[VFS] passthrough open path='%s' size=%llu id=%d\n",
+                   path.c_str(), static_cast<unsigned long long>(snap.size),
+                   backingId);
+    }
+  }
+
   const uint64_t fh = ctx->next_fh.fetch_add(1, std::memory_order_relaxed);
   {
     std::scoped_lock lock(ctx->open_files_mutex);
@@ -2563,11 +2709,23 @@ void mo2_open(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info* fi)
     of.content_dirty = truncateOnOpen && fd >= 0;
     of.virtual_size  = openSize;
     of.virtual_mtime = openMtime;
+    of.backing_id    = backingId;
+    of.passthrough_tracked = passthroughTracked;
     ctx->open_files[fh] = std::move(of);
   }
 
   fi->fh = fh;
   fi->keep_cache = vfsKeepCache(ctx);
+  // Wine closes through two flushes per handle. Read-only handles have no
+  // dirty metadata to push (release still runs), so skip those round-trips.
+  // Writable handles keep flush: it publishes size/mtime for still-open files.
+  fi->noflush = (!writable && !ctx->cache_disabled) ? 1 : 0;
+  if (backingId > 0) {
+    // The kernel serves this handle's page cache from the backing file; it
+    // rejects a passthrough open that also asks to keep FUSE-side pages.
+    fi->backing_id = backingId;
+    fi->keep_cache = 0;
+  }
 
   fuse_reply_open(req, fi);
 }
@@ -3586,6 +3744,9 @@ void mo2_release(fuse_req_t req, fuse_ino_t ino, struct fuse_file_info* fi)
       if (it->second.fd >= 0) {
         close(it->second.fd);
       }
+      if (it->second.passthrough_tracked) {
+        releasePassthroughOpen(ctx, ino, it->second.backing_id);
+      }
       ctx->open_files.erase(it);
     }
   }
@@ -4040,11 +4201,11 @@ void mo2_removexattr(fuse_req_t req, fuse_ino_t /*ino*/, const char* /*name*/)
 }
 
 #if FUSE_USE_VERSION < 35
-void mo2_ioctl(fuse_req_t req, fuse_ino_t /*ino*/, int cmd, void* /*arg*/,
+void mo2_ioctl(fuse_req_t req, fuse_ino_t ino, int cmd, void* /*arg*/,
                struct fuse_file_info* /*fi*/, unsigned /*flags*/,
                const void* /*in_buf*/, size_t /*in_bufsz*/, size_t out_bufsz)
 #else
-void mo2_ioctl(fuse_req_t req, fuse_ino_t /*ino*/, unsigned int cmd, void* /*arg*/,
+void mo2_ioctl(fuse_req_t req, fuse_ino_t ino, unsigned int cmd, void* /*arg*/,
                struct fuse_file_info* /*fi*/, unsigned /*flags*/,
                const void* /*in_buf*/, size_t /*in_bufsz*/, size_t out_bufsz)
 #endif
@@ -4075,12 +4236,27 @@ void mo2_ioctl(fuse_req_t req, fuse_ino_t /*ino*/, unsigned int cmd, void* /*arg
 #endif
 
   if (ucmd == static_cast<unsigned int>(FS_IOC_GETFLAGS)) {
-    if (ctx != nullptr && ctx->zero_file_flags && out_bufsz >= sizeof(uint32_t)) {
-      const uint32_t fileFlags = 0;
-      fuse_reply_ioctl(req, 0, &fileFlags, sizeof(fileFlags));
-      return;
+    if (ctx != nullptr && out_bufsz >= sizeof(uint32_t)) {
+      bool isDirectory = false;
+      if (ctx->advertise_case_insensitive) {
+        if (ino == FUSE_ROOT_ID) {
+          isDirectory = true;
+        } else if (auto index = runtimeIndex(ctx); index != nullptr) {
+          const auto node = index->node(ino);
+          isDirectory = node.has_value() && node->is_directory;
+        }
+      }
+      // Wine asks this after an exact-case lookup fails. Calling a directory
+      // casefolded makes it report the miss instead of scanning the directory
+      // for a case variant that lookup has already ruled out.
+      if (const auto flags = mo2FileFlagsReply(ctx->advertise_case_insensitive,
+                                               ctx->zero_file_flags, isDirectory)) {
+        const uint32_t fileFlags = *flags;
+        fuse_reply_ioctl(req, 0, &fileFlags, sizeof(fileFlags));
+        return;
+      }
     }
-    // The compatibility default is unchanged; zero-flags success is opt-in.
+    // Without either option the answer stays ENOTTY, as before.
     fuse_reply_err(req, ENOTTY);
     return;
   }

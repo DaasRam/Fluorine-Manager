@@ -1,5 +1,6 @@
 #include "fuseconnector.h"
 #include "fusemountoptions.h"
+#include "vfs/fusepassthrough.h"
 
 #include "memorydiagnostics.h"
 #include "mountpathutils.h"
@@ -33,6 +34,7 @@
 #include <iplugingame.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cerrno>
 #include <cstdio>
@@ -932,6 +934,45 @@ bool FuseConnector::mount(
       std::getenv("FLUORINE_VFS_ENABLE_READDIRPLUS") != nullptr;
   m_context->zero_file_flags       =
       std::getenv("FLUORINE_VFS_ZERO_FILE_FLAGS") != nullptr;
+  m_context->advertise_case_insensitive =
+      instanceSettings.value(kFuseCaseInsensitiveHintSetting, true).toBool() &&
+      std::getenv("FLUORINE_VFS_DISABLE_CASE_INSENSITIVE_HINT") == nullptr;
+  if (instanceSettings.value(kFusePassthroughSetting, false).toBool()) {
+    const std::string bundled =
+        (QCoreApplication::applicationDirPath() + "/fluorine-fuse-helper")
+            .toStdString();
+    const auto status =
+        fusepassthrough::helperStatus(fusepassthrough::kInstalledHelperPath, bundled);
+    if (status == fusepassthrough::HelperStatus::Ready) {
+      m_context->passthrough             = std::make_shared<fusepassthrough::Helper>();
+      m_context->passthrough_helper_path = fusepassthrough::kInstalledHelperPath;
+      m_context->passthrough_trace =
+          std::getenv("FLUORINE_VFS_TRACE_PASSTHROUGH") != nullptr;
+      if (const char* minSize = std::getenv("FLUORINE_VFS_PASSTHROUGH_MIN_SIZE")) {
+        m_context->passthrough_min_size = std::strtoull(minSize, nullptr, 10);
+      }
+      if (const char* exts = std::getenv("FLUORINE_VFS_PASSTHROUGH_EXTS")) {
+        std::string current;
+        for (const char* c = exts;; ++c) {
+          if (*c == ',' || *c == '\0') {
+            if (!current.empty()) m_context->passthrough_extensions.push_back(current);
+            current.clear();
+            if (*c == '\0') break;
+          } else {
+            current.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*c))));
+          }
+        }
+      }
+    } else {
+      log::warn("VFS passthrough is enabled but its helper is not ready ({}); "
+                "using normal reads. Run the setup again from Settings.",
+                status == fusepassthrough::HelperStatus::NotInstalled
+                    ? "not installed"
+                    : status == fusepassthrough::HelperStatus::Outdated
+                          ? "outdated"
+                          : "missing capability");
+    }
+  }
   m_context->auto_create_dirs      = m_autoCreateDirs;
   const auto indexStart = std::chrono::steady_clock::now();
   const std::size_t prewarmed = mo2PrewarmLookupIndex(m_context.get());
@@ -951,22 +992,46 @@ bool FuseConnector::mount(
   // "fuse: reading device: Invalid argument" on some kernels where
   // libfuse's receive buffer is sized off max_write + header and the
   // kernel reads don't fit.  1MB is the safe ceiling.
-  std::vector<std::string> argvStorage = fuseMountArguments(allowOther);
   std::fprintf(stderr, "[VFS] libfuse=%s headers=%d.%d\n",
                fuse_pkgversion(), FUSE_MAJOR_VERSION, FUSE_MINOR_VERSION);
 
-  std::vector<char*> argv;
-  argv.reserve(argvStorage.size());
-  for (auto& s : argvStorage) {
-    argv.push_back(s.data());
+  // io_uring is opt-in. It only takes effect when the kernel parameter is on
+  // (libfuse otherwise keeps the classic path), and libfuse older than 3.18
+  // rejects the option outright, so a failed session falls back without it.
+  bool ioUring = instanceSettings.value(kFuseIoUringSetting, false).toBool();
+  if (ioUring && !fuseIoUringKernelEnabled()) {
+    std::fprintf(stderr,
+                 "[VFS] io_uring requested but %s is not enabled; using the "
+                 "standard FUSE transport\n",
+                 kFuseIoUringKernelParameter);
   }
-
-  struct fuse_args args = FUSE_ARGS_INIT(static_cast<int>(argv.size()), argv.data());
 
   struct fuse_lowlevel_ops ops;
   setupFuseOps(&ops);
 
-  m_session = fuse_session_new(&args, &ops, sizeof(ops), m_context.get());
+  const auto createSession = [&](bool withIoUring) -> struct fuse_session* {
+    std::vector<std::string> argvStorage = fuseMountArguments(allowOther, withIoUring);
+    std::vector<char*> argv;
+    argv.reserve(argvStorage.size());
+    for (auto& arg : argvStorage) {
+      argv.push_back(arg.data());
+    }
+    struct fuse_args args = FUSE_ARGS_INIT(static_cast<int>(argv.size()), argv.data());
+    struct fuse_session* session =
+        fuse_session_new(&args, &ops, sizeof(ops), m_context.get());
+    if (session == nullptr) {
+      fuse_opt_free_args(&args);
+    }
+    return session;
+  };
+
+  m_session = createSession(ioUring);
+  if (m_session == nullptr && ioUring) {
+    std::fprintf(stderr,
+                 "[VFS] libfuse rejected the io_uring option; retrying without it\n");
+    ioUring   = false;
+    m_session = createSession(false);
+  }
   if (m_session == nullptr) {
     throw FuseConnectorException(QObject::tr("Failed to create FUSE session"));
   }
@@ -1004,7 +1069,8 @@ bool FuseConnector::mount(
     // eliminating contention on a single fd lock under heavy parallel I/O.
     struct fuse_loop_config* cfg = fuse_loop_cfg_create();
     fuse_loop_cfg_set_clone_fd(cfg, 1);
-    fuse_loop_cfg_set_max_threads(cfg, 16);
+    fuse_loop_cfg_set_max_threads(
+        cfg, fuseWorkerThreadCount(std::thread::hardware_concurrency()));
     fuse_session_loop_mt(m_session, cfg);
     fuse_loop_cfg_destroy(cfg);
   });
@@ -1047,6 +1113,10 @@ void FuseConnector::unmount()
 
   if (m_fuseThread.joinable()) {
     m_fuseThread.join();
+  }
+
+  if (m_context != nullptr && m_context->passthrough != nullptr) {
+    m_context->passthrough->stop();
   }
 
   if (m_context != nullptr) {

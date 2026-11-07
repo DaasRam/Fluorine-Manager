@@ -5,18 +5,27 @@
 #include "vfs/mo2filesystem.h"
 
 #include <fcntl.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 
@@ -98,6 +107,12 @@ public:
   const fs::path& overwrite() const { return m_overwrite; }
   const fs::path& staging() const { return m_staging; }
   const fs::path& mountPoint() const { return m_mount; }
+  // Applied by mount(); set before calling it.
+  bool advertiseCaseInsensitive = false;
+  // Path of a fluorine-fuse-helper to enable kernel passthrough with; files of
+  // at least passthroughMinSize use it.
+  std::string passthroughHelper;
+  uint64_t passthroughMinSize = 1;
   Mo2FsContext* context() const { return m_ctx.get(); }
   bool valid() const { return !m_root.empty(); }
 
@@ -139,6 +154,12 @@ public:
                                 {m_overwrite.string(), "Overwrite"}};
     m_ctx->uid = ::getuid();
     m_ctx->gid = ::getgid();
+    m_ctx->advertise_case_insensitive = advertiseCaseInsensitive;
+    if (!passthroughHelper.empty()) {
+      m_ctx->passthrough = std::make_shared<fusepassthrough::Helper>();
+      m_ctx->passthrough_helper_path = passthroughHelper;
+      m_ctx->passthrough_min_size    = passthroughMinSize;
+    }
     mo2PrewarmLookupIndex(m_ctx.get());
 
     fuse_lowlevel_ops ops {};
@@ -160,6 +181,7 @@ public:
     ops.flush = mo2_flush;
     ops.access = mo2_access;
     ops.statfs = mo2_statfs;
+    ops.ioctl = mo2_ioctl;
 
     std::string arg0 = "mo2fuse", o = "-o", fsname = "fsname=mo2test",
                 maxRead = "max_read=1048576";
@@ -386,4 +408,409 @@ TEST(VfsInPlaceWrites, ReadOnlyModFileFallsBackToCopyOnWrite)
   vfs.unmount();
   EXPECT_EQ(readText(vfs.modA() / "locked.ini"), "orig");
   EXPECT_EQ(readText(vfs.staging() / "locked.ini"), "new");
+}
+
+namespace
+{
+// FS_IOC_GETFLAGS on an open fd; returns errno (0 on success).
+int getFlags(const fs::path& path, int openFlags, unsigned int* flags)
+{
+  const int fd = open(path.c_str(), openFlags);
+  if (fd < 0) return errno;
+  int err = 0;
+  int value = 0;
+  if (ioctl(fd, FS_IOC_GETFLAGS, &value) != 0) {
+    err = errno;
+  } else {
+    *flags = static_cast<unsigned int>(value);
+  }
+  close(fd);
+  return err;
+}
+}  // namespace
+
+TEST(VfsCaseInsensitiveHint, DirectoriesReportCaseFoldWhenEnabled)
+{
+  MountedVfs vfs;
+  ASSERT_TRUE(vfs.valid());
+  writeText(vfs.modA() / "Meshes/outfit.nif", "x");
+  vfs.addModFile(vfs.modA() / "Meshes/outfit.nif", "Meshes/outfit.nif");
+  vfs.advertiseCaseInsensitive = true;
+  MOUNT_OR_SKIP(vfs);
+
+  unsigned int flags = 0;
+  ASSERT_EQ(getFlags(vfs.mountPoint() / "Meshes", O_RDONLY | O_DIRECTORY, &flags), 0);
+  EXPECT_NE(flags & kMo2CaseFoldFlag, 0u);
+  flags = 0;
+  ASSERT_EQ(getFlags(vfs.mountPoint(), O_RDONLY | O_DIRECTORY, &flags), 0);
+  EXPECT_NE(flags & kMo2CaseFoldFlag, 0u);
+  // Regular files are not directories and keep the plain ENOTTY answer.
+  EXPECT_EQ(getFlags(vfs.mountPoint() / "Meshes/outfit.nif", O_RDONLY, &flags), ENOTTY);
+  vfs.unmount();
+}
+
+TEST(VfsCaseInsensitiveHint, DirectoriesStayPlainWhenDisabled)
+{
+  MountedVfs vfs;
+  ASSERT_TRUE(vfs.valid());
+  writeText(vfs.modA() / "Meshes/outfit.nif", "x");
+  vfs.addModFile(vfs.modA() / "Meshes/outfit.nif", "Meshes/outfit.nif");
+  MOUNT_OR_SKIP(vfs);
+
+  unsigned int flags = 0;
+  EXPECT_EQ(getFlags(vfs.mountPoint() / "Meshes", O_RDONLY | O_DIRECTORY, &flags), ENOTTY);
+  vfs.unmount();
+}
+
+TEST(VfsCaseInsensitiveHint, ReplyPolicy)
+{
+  EXPECT_EQ(mo2FileFlagsReply(true, false, true), kMo2CaseFoldFlag);
+  EXPECT_EQ(mo2FileFlagsReply(true, true, true), kMo2CaseFoldFlag);
+  EXPECT_FALSE(mo2FileFlagsReply(true, false, false).has_value());
+  EXPECT_EQ(mo2FileFlagsReply(true, true, false), 0u);
+  EXPECT_FALSE(mo2FileFlagsReply(false, false, true).has_value());
+  EXPECT_EQ(mo2FileFlagsReply(false, true, true), 0u);
+}
+
+TEST(VfsNoFlush, ReadOnlyHandlesSkipFlushButWritableHandlesKeepIt)
+{
+  MountedVfs vfs;
+  ASSERT_TRUE(vfs.valid());
+  writeText(vfs.modA() / "a.ini", "abc");
+  vfs.addModFile(vfs.modA() / "a.ini", "a.ini");
+  MOUNT_OR_SKIP(vfs);
+  const auto flushes = [&] {
+    return vfs.context()->flush_count.load(std::memory_order_relaxed);
+  };
+
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_EQ(readText(vfs.mountPoint() / "a.ini"), "abc");
+  }
+  // close() waits for FLUSH when the kernel sends one, so the count is exact.
+  EXPECT_EQ(flushes(), 0u);
+
+  ASSERT_TRUE(writeFd(vfs.mountPoint() / "a.ini", O_WRONLY, "Z"));
+  EXPECT_GE(flushes(), 1u);
+  vfs.unmount();
+  EXPECT_EQ(readText(vfs.modA() / "a.ini"), "Zbc");
+}
+
+// ---------------------------------------------------------------------------
+// Kernel passthrough
+// ---------------------------------------------------------------------------
+
+TEST(FusePassthroughHelper, StatusReflectsInstallState)
+{
+  char tmpl[] = "/tmp/fluorine-passthrough-status-XXXXXX";
+  ASSERT_NE(mkdtemp(tmpl), nullptr);
+  const fs::path dir = tmpl;
+  const std::string missing = (dir / "missing").string();
+  const std::string installed = (dir / "installed").string();
+  const std::string bundled   = (dir / "bundled").string();
+
+  using fusepassthrough::HelperStatus;
+  EXPECT_EQ(fusepassthrough::helperStatus(missing, ""), HelperStatus::NotInstalled);
+
+  writeText(installed, "helper v1");
+  // A plain file never carries the capability xattr.
+  EXPECT_EQ(fusepassthrough::helperStatus(installed, ""),
+            HelperStatus::MissingCapability);
+
+  writeText(bundled, "helper v2");
+  EXPECT_EQ(fusepassthrough::helperStatus(installed, bundled),
+            HelperStatus::Outdated);
+
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+}
+
+TEST(FusePassthroughHelper, ClientSpeaksTheHelperProtocol)
+{
+  int pair[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), 0);
+
+  struct Seen
+  {
+    uint32_t op = 0;
+    uint32_t backingId = 0;
+    int fdCount = 0;
+  };
+  std::vector<Seen> seen;
+  std::thread fake([&, sock = pair[1]] {
+    int nextId = 7;
+    for (;;) {
+      uint32_t request[2] = {};
+      struct iovec iov{request, sizeof(request)};
+      char control[CMSG_SPACE(sizeof(int) * 2)];
+      struct msghdr msg{};
+      msg.msg_iov        = &iov;
+      msg.msg_iovlen     = 1;
+      msg.msg_control    = control;
+      msg.msg_controllen = sizeof(control);
+      const ssize_t n = recvmsg(sock, &msg, 0);
+      if (n != static_cast<ssize_t>(sizeof(request))) break;  // EOF
+      Seen entry;
+      entry.op = request[0];
+      entry.backingId = request[1];
+      for (cmsghdr* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+        if (c->cmsg_type != SCM_RIGHTS) continue;
+        const int count = static_cast<int>((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+        for (int i = 0; i < count; ++i) close(reinterpret_cast<int*>(CMSG_DATA(c))[i]);
+        entry.fdCount = count;
+      }
+      seen.push_back(entry);
+      const int32_t result = entry.op == 1 ? nextId++ : (entry.backingId == 7 ? 0 : -EINVAL);
+      send(sock, &result, sizeof(result), 0);
+    }
+    close(sock);
+  });
+
+  {
+    fusepassthrough::Helper helper;
+    int devnull = ::open("/dev/null", O_RDONLY);
+    int backing = ::open("/dev/null", O_RDONLY);
+    ASSERT_TRUE(helper.attach(pair[0], devnull));
+    EXPECT_EQ(helper.open(backing), 7);
+    EXPECT_EQ(helper.open(backing), 8);
+    helper.close(7);
+    helper.stop();
+    EXPECT_FALSE(helper.running());
+    EXPECT_EQ(helper.open(backing), -ENODEV);
+    ::close(devnull);
+    ::close(backing);
+  }
+  fake.join();
+
+  ASSERT_EQ(seen.size(), 3u);
+  EXPECT_EQ(seen[0].op, 1u);
+  EXPECT_EQ(seen[0].fdCount, 2);
+  EXPECT_EQ(seen[2].op, 2u);
+  EXPECT_EQ(seen[2].backingId, 7u);
+  EXPECT_EQ(seen[2].fdCount, 1);
+}
+
+TEST(VfsPassthrough, MissingHelperFallsBackToNormalReads)
+{
+  MountedVfs vfs;
+  ASSERT_TRUE(vfs.valid());
+  vfs.passthroughHelper = "/nonexistent/fluorine-fuse-helper";
+  writeText(vfs.modA() / "big.bin", std::string(64 * 1024, 'x'));
+  vfs.addModFile(vfs.modA() / "big.bin", "big.bin");
+  MOUNT_OR_SKIP(vfs);
+
+  EXPECT_EQ(readText(vfs.mountPoint() / "big.bin").size(), 64u * 1024);
+  EXPECT_FALSE(vfs.context()->passthrough_active.load());
+  EXPECT_EQ(vfs.context()->passthrough_opens.load(), 0u);
+  vfs.unmount();
+}
+
+// Needs a helper that holds CAP_SYS_ADMIN (installed through Settings, or built
+// and `setcap`ed by hand) and a kernel with FUSE passthrough:
+//   FLUORINE_TEST_PASSTHROUGH_HELPER=/path/to/fluorine-fuse-helper
+TEST(VfsPassthrough, LargeReadOnlyFilesBypassUserspace)
+{
+  const char* helper = std::getenv("FLUORINE_TEST_PASSTHROUGH_HELPER");
+  if (helper == nullptr) GTEST_SKIP() << "FLUORINE_TEST_PASSTHROUGH_HELPER not set";
+
+  MountedVfs vfs;
+  ASSERT_TRUE(vfs.valid());
+  vfs.passthroughHelper  = helper;
+  vfs.passthroughMinSize = 1024 * 1024;
+
+  std::string big(6 * 1024 * 1024, '\0');
+  for (size_t i = 0; i < big.size(); ++i) big[i] = static_cast<char>((i * 31 + i / 4096) & 0xff);
+  writeText(vfs.modA() / "big.bin", big);
+  writeText(vfs.modA() / "small.txt", "tiny");
+  vfs.addModFile(vfs.modA() / "big.bin", "big.bin");
+  vfs.addModFile(vfs.modA() / "small.txt", "small.txt");
+  MOUNT_OR_SKIP(vfs);
+  // Capabilities are negotiated when the first request is served.
+  struct stat rootStat {};
+  ASSERT_EQ(stat(vfs.mountPoint().c_str(), &rootStat), 0);
+  if (!vfs.context()->passthrough_active.load()) {
+    GTEST_SKIP() << "kernel or helper did not enable passthrough";
+  }
+
+  const auto reads = [&] { return vfs.context()->read_count.load(); };
+  EXPECT_EQ(readText(vfs.mountPoint() / "small.txt"), "tiny");
+  const uint64_t readsAfterSmall = reads();
+  EXPECT_GE(readsAfterSmall, 1u);  // small files still go through userspace
+
+  EXPECT_EQ(readText(vfs.mountPoint() / "big.bin"), big);
+  EXPECT_EQ(vfs.context()->passthrough_opens.load(), 1u);
+  EXPECT_EQ(reads(), readsAfterSmall) << "reads of a passthrough file reached userspace";
+
+  // A write open of the same file must not use passthrough.
+  ASSERT_TRUE(writeFd(vfs.mountPoint() / "big.bin", O_WRONLY, "Z"));
+  EXPECT_EQ(vfs.context()->passthrough_opens.load(), 1u);
+  vfs.unmount();
+  EXPECT_EQ(readText(vfs.modA() / "big.bin").substr(0, 1), "Z");
+}
+
+// How Wine loads DLLs and maps data: private (copy-on-write) and executable
+// mappings, shared read mappings, and several handles reading one file at once.
+TEST(VfsPassthrough, MappingsAndConcurrentReadsMatchTheRealFile)
+{
+  const char* helper = std::getenv("FLUORINE_TEST_PASSTHROUGH_HELPER");
+  if (helper == nullptr) GTEST_SKIP() << "FLUORINE_TEST_PASSTHROUGH_HELPER not set";
+
+  MountedVfs vfs;
+  ASSERT_TRUE(vfs.valid());
+  vfs.passthroughHelper  = helper;
+  vfs.passthroughMinSize = 1024 * 1024;
+
+  const size_t size = 6 * 1024 * 1024;
+  std::string data(size, '\0');
+  for (size_t i = 0; i < size; ++i) data[i] = static_cast<char>((i * 131 + i / 997) & 0xff);
+  writeText(vfs.modA() / "image.dll", data);
+  vfs.addModFile(vfs.modA() / "image.dll", "image.dll");
+  MOUNT_OR_SKIP(vfs);
+  struct stat rootStat {};
+  ASSERT_EQ(stat(vfs.mountPoint().c_str(), &rootStat), 0);
+  if (!vfs.context()->passthrough_active.load()) {
+    GTEST_SKIP() << "kernel or helper did not enable passthrough";
+  }
+
+  const std::string path = (vfs.mountPoint() / "image.dll").string();
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  ASSERT_GE(fd, 0);
+  EXPECT_EQ(vfs.context()->passthrough_opens.load(), 1u);
+
+  // Read-only private mapping, as for a data file.
+  void* ro = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+  ASSERT_NE(ro, MAP_FAILED) << "private read mapping: " << strerror(errno);
+  EXPECT_EQ(std::memcmp(ro, data.data(), size), 0);
+
+  // Executable private mapping, as the PE loader maps a DLL image.
+  void* exec = mmap(nullptr, size, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+  ASSERT_NE(exec, MAP_FAILED) << "executable mapping: " << strerror(errno);
+  EXPECT_EQ(std::memcmp(exec, data.data(), size), 0);
+
+  // Writable private mapping (relocations): writes stay in memory.
+  void* cow = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+  ASSERT_NE(cow, MAP_FAILED) << "copy-on-write mapping: " << strerror(errno);
+  static_cast<char*>(cow)[4096] ^= 0x5a;
+  EXPECT_NE(static_cast<char*>(cow)[4096], data[4096]);
+  EXPECT_EQ(std::memcmp(ro, data.data(), size), 0) << "private write leaked";
+
+  // Shared read mapping.
+  void* shared = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+  ASSERT_NE(shared, MAP_FAILED) << "shared read mapping: " << strerror(errno);
+  EXPECT_EQ(std::memcmp(shared, data.data(), size), 0);
+
+  // Several handles, each reading the whole file in odd-sized chunks at once.
+  std::mutex failureMutex;
+  std::vector<std::string> failures;
+  const auto fail = [&](const std::string& what) {
+    std::scoped_lock lock(failureMutex);
+    failures.push_back(what);
+  };
+  std::vector<std::thread> readers;
+  for (int t = 0; t < 4; ++t) {
+    readers.emplace_back([&, t] {
+      const int h = ::open(path.c_str(), O_RDONLY);
+      if (h < 0) {
+        fail("reader " + std::to_string(t) + ": open failed: " + strerror(errno));
+        return;
+      }
+      std::string chunk(7919 + t * 1000, '\0');
+      for (size_t off = 0; off < size; off += chunk.size()) {
+        const size_t want = std::min(chunk.size(), size - off);
+        const ssize_t n = pread(h, chunk.data(), chunk.size(), static_cast<off_t>(off));
+        if (n != static_cast<ssize_t>(want)) {
+          fail("reader " + std::to_string(t) + ": pread at " + std::to_string(off) +
+               " returned " + std::to_string(n) + ", wanted " + std::to_string(want) +
+               " (errno " + std::to_string(errno) + ")");
+          break;
+        }
+        if (std::memcmp(chunk.data(), data.data() + off, want) != 0) {
+          fail("reader " + std::to_string(t) + ": data differs at " + std::to_string(off));
+          break;
+        }
+      }
+      ::close(h);
+    });
+  }
+  for (auto& r : readers) r.join();
+  for (const auto& f : failures) ADD_FAILURE() << f;
+
+  munmap(ro, size);
+  munmap(exec, size);
+  munmap(cow, size);
+  munmap(shared, size);
+  ::close(fd);
+  vfs.unmount();
+}
+
+// The kernel allows one backing file per inode and refuses to mix passthrough
+// and normal opens of it, so opens of one file must share a backing id and a
+// writer must not poison later readers.
+TEST(VfsPassthrough, OpensOfOneFileShareABackingIdAndWritersStayNormal)
+{
+  const char* helper = std::getenv("FLUORINE_TEST_PASSTHROUGH_HELPER");
+  if (helper == nullptr) GTEST_SKIP() << "FLUORINE_TEST_PASSTHROUGH_HELPER not set";
+
+  MountedVfs vfs;
+  ASSERT_TRUE(vfs.valid());
+  vfs.passthroughHelper  = helper;
+  vfs.passthroughMinSize = 1024 * 1024;
+  const std::string data(3 * 1024 * 1024, 'q');
+  writeText(vfs.modA() / "Big.esp", data);
+  vfs.addModFile(vfs.modA() / "Big.esp", "Big.esp");
+  MOUNT_OR_SKIP(vfs);
+  struct stat rootStat {};
+  ASSERT_EQ(stat(vfs.mountPoint().c_str(), &rootStat), 0);
+  if (!vfs.context()->passthrough_active.load()) {
+    GTEST_SKIP() << "kernel or helper did not enable passthrough";
+  }
+  const std::string path = (vfs.mountPoint() / "Big.esp").string();
+  const auto registrations = [&] { return vfs.context()->passthrough_opens.load(); };
+
+  // Games open the same plugin several times (wineserver, then the process).
+  const int a = ::open(path.c_str(), O_RDONLY);
+  const int b = ::open(path.c_str(), O_RDONLY);
+  const int c = ::open(path.c_str(), O_RDONLY);
+  ASSERT_GE(a, 0) << strerror(errno);
+  ASSERT_GE(b, 0) << "second open: " << strerror(errno);
+  ASSERT_GE(c, 0) << "third open: " << strerror(errno);
+  EXPECT_EQ(registrations(), 1u) << "opens must share one backing id";
+  std::string buf(4096, '\0');
+  EXPECT_EQ(pread(b, buf.data(), buf.size(), 1000), 4096);
+  EXPECT_EQ(buf, data.substr(1000, 4096));
+  ::close(a);
+  // Still readable after the first handle closes: the shared id stays alive.
+  EXPECT_EQ(pread(c, buf.data(), buf.size(), 2000), 4096);
+  EXPECT_EQ(buf, data.substr(2000, 4096));
+  ::close(b);
+  ::close(c);
+
+  // After every passthrough handle is gone a writer can open the file...
+  {
+    const int w = ::open(path.c_str(), O_RDWR);
+    ASSERT_GE(w, 0) << "writer open after readers closed: " << strerror(errno);
+    // ...and while it is open, readers fall back to normal reads.
+    const uint64_t before = registrations();
+    const int r = ::open(path.c_str(), O_RDONLY);
+    ASSERT_GE(r, 0) << "reader open beside a writer: " << strerror(errno);
+    EXPECT_EQ(registrations(), before) << "reader must not use passthrough beside a writer";
+    EXPECT_EQ(pread(r, buf.data(), buf.size(), 0), 4096);
+    EXPECT_EQ(buf, data.substr(0, 4096));
+    ::close(r);
+    ::close(w);
+  }
+
+  // Once the writer is gone, passthrough is available again. The kernel sends
+  // RELEASE asynchronously after close(), so give it a moment to arrive.
+  const uint64_t before = registrations();
+  for (int attempt = 0; attempt < 100 && registrations() == before; ++attempt) {
+    const int again = ::open(path.c_str(), O_RDONLY);
+    ASSERT_GE(again, 0) << strerror(errno);
+    ::close(again);
+    if (registrations() == before) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  }
+  EXPECT_EQ(registrations(), before + 1)
+      << "passthrough never became available again after the writer closed";
+  vfs.unmount();
 }

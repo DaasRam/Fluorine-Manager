@@ -367,19 +367,22 @@ int spawn(const SpawnParameters& sp, env::NativeProcess& process)
     bool useSteamDrm                  = true;
     QString storeVariant;
     if (instanceForLaunch) {
-      const QSettings instanceIni(instanceForLaunch->filename(), QSettings::IniFormat);
-      // Unless the user chose explicitly, only Steam-library installs get the
-      // Steam bridge (and the background Steam start that comes with it).
-      useSteamDrm = instanceIni
-                        .value("fluorine/steam_drm",
-                               ProtonLauncher::defaultSteamDrmForGame(
-                                   sp.gameDirectory.absolutePath()))
-                        .toBool();
-      storeVariant    = instanceIni.value("game_edition").toString().trimmed();
+      const auto choice = ProtonLauncher::steamDrmForInstance(
+          instanceForLaunch->filename(), sp.gameDirectory.absolutePath());
+      useSteamDrm  = choice.enabled;
+      storeVariant = choice.storeVariant;
+      log::info("Steam DRM bridge {} ({}), store variant '{}', game dir '{}'",
+                useSteamDrm ? "on" : "off",
+                choice.explicitSetting ? "instance setting" : "default",
+                storeVariant, choice.gameDirectory);
     }
 
     launcher.setSteamDrm(useSteamDrm && sp.useSteam)
         .setStoreVariant(storeVariant)
+        .setUseSteamShaderCache(
+            QSettings().value("fluorine/use_steam_shader_cache", true).toBool())
+        .setRecordSteamPipelines(
+            QSettings().value("fluorine/record_steam_pipelines", true).toBool())
         .setUseSLR(true);
 
     const QString prefixPath = resolvePrefixPath();
@@ -410,6 +413,9 @@ int spawn(const SpawnParameters& sp, env::NativeProcess& process)
     }
     if (!sp.usvfsRequestPath.isEmpty()) {
       launcher.setUsvfsRequest(sp.usvfsRequestPath);
+      if (!sp.usvfsLogPath.isEmpty()) {
+        launcher.setUsvfsLog(sp.usvfsLogPath);
+      }
 
       bool exactQueryExhaustion = false;
       bool sharedContext        = false;

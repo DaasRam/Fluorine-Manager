@@ -4,6 +4,7 @@
 #include <fuse3/fuse_lowlevel.h>
 
 #include "archiveindex.h"
+#include "fusepassthrough.h"
 #include "inodetable.h"
 #include "overwritemanager.h"
 #include "runtimeindex.h"
@@ -11,15 +12,35 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <condition_variable>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+// FS_CASEFOLD_FL (linux/fs.h, 5.2+) is the same bit as EXT4_CASEFOLD_FL, which
+// is what Wine tests after FS_IOC_GETFLAGS. Defined here so older headers work.
+inline constexpr uint32_t kMo2CaseFoldFlag = 0x40000000u;
+
+// Reply for FS_IOC_GETFLAGS, or nullopt to answer ENOTTY like a filesystem
+// without inode flags. Only directories advertise case-insensitivity.
+inline std::optional<uint32_t> mo2FileFlagsReply(bool advertiseCaseInsensitive,
+                                                 bool zeroFlags, bool isDirectory)
+{
+  if (advertiseCaseInsensitive && isDirectory) {
+    return kMo2CaseFoldFlag;
+  }
+  if (zeroFlags) {
+    return 0u;
+  }
+  return std::nullopt;
+}
 
 struct Mo2OpenFileCleanupResult
 {
@@ -76,6 +97,12 @@ struct Mo2FsContext
     bool content_dirty = false;
     uint64_t virtual_size = 0;
     std::chrono::system_clock::time_point virtual_mtime;
+    // FUSE passthrough backing id (0 = none). Reads of this handle never reach
+    // userspace. The id is shared by every passthrough open of the inode and
+    // returned to the helper when the last of them is released.
+    int backing_id = 0;
+    // Counted in Mo2FsContext::passthrough_inodes (see there).
+    bool passthrough_tracked = false;
   };
 
   std::unordered_map<uint64_t, OpenFile> open_files;
@@ -258,10 +285,43 @@ struct Mo2FsContext
   // Not meant to stay on by default — see the June 2026 shader-cache/INI-
   // clobber fix for why keep_cache=1 exists normally.
   bool cache_disabled = false;
+
+  // Kernel passthrough for large read-only files. `passthrough` is set before
+  // mounting when the user enabled it and the privileged helper is ready; it
+  // stays null otherwise. `passthrough_active` is true once init negotiated
+  // the capability and the helper started.
+  std::shared_ptr<fusepassthrough::Helper> passthrough;
+  std::string passthrough_helper_path;
+  uint64_t passthrough_min_size = fusepassthrough::kDefaultMinFileSize;
+  // Diagnostics (FLUORINE_VFS_PASSTHROUGH_EXTS=bsa,esm limits passthrough to
+  // those extensions; FLUORINE_VFS_TRACE_PASSTHROUGH logs each registered file).
+  std::vector<std::string> passthrough_extensions;
+  bool passthrough_trace = false;
+  // The kernel allows one backing file per FUSE inode, and refuses to mix
+  // passthrough and normal opens of an inode, so opens are tracked per inode:
+  // every passthrough open of an inode shares one backing id, and an inode with
+  // a normal open (for example a writer) stays off passthrough until it closes.
+  // Only inodes eligible for passthrough (large enough, allowed extension) are
+  // tracked here.
+  struct PassthroughInode
+  {
+    int backing_id = 0;
+    uint32_t passthrough_refs = 0;
+    uint32_t normal_refs      = 0;
+  };
+  std::unordered_map<uint64_t, PassthroughInode> passthrough_inodes;
+  std::mutex passthrough_mutex;
+  std::atomic<bool> passthrough_active{false};
+  std::atomic<uint64_t> passthrough_opens{0};
+  std::atomic<uint64_t> passthrough_fallbacks{0};
   bool no_opendir_supported = false;
   bool disable_no_opendir = false;
   bool readdirplus_enabled = false;
   bool zero_file_flags = false;
+  // Answer FS_IOC_GETFLAGS on directories with the casefold flag. Wine then
+  // trusts that exact-case misses are real and skips its directory scan; lookup
+  // is already case-insensitive (normalizeForLookup), so the scan can find nothing.
+  bool advertise_case_insensitive = false;
   bool trace_audio_reads = false;
 
   // When true, mo2_lookup inserts phantom directories for missing path
