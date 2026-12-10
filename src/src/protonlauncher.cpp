@@ -1,5 +1,5 @@
 #include "protonlauncher.h"
-#include "faudioruntime.h"
+#include "audioruntime.h"
 
 #include "fluorinepaths.h"
 #include "launchenvironment.h"
@@ -912,17 +912,27 @@ bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
     return false;
   }
 
-  FAudioPayload audio;
-  QString audioError;
-  if (!refreshFAudioPayload(
-          m_prefixPath, QCoreApplication::applicationDirPath() + "/faudio",
-          qEnvironmentVariable("FLUORINE_FAUDIO_VARIANT"), audio, audioError)) {
-    MOBase::log::error("Could not prepare FAudio for Proton: {}", audioError);
-    errno = EIO;
-    return false;
-  }
-  if (audio.changed) {
-    MOBase::log::info("Updated prefix FAudio {} for Proton '{}'", audio.version, m_protonPath);
+  if (prefixUsesBundledFAudio(m_prefixPath)) {
+    // 0.4.x prefixes replaced Microsoft's audio DLLs with bundled FAudio.
+    MOBase::log::warn(
+        "This prefix still uses the bundled FAudio audio runtime from an older "
+        "Fluorine version, which is no longer supported. Recreate the prefix "
+        "(Settings > Proton > Recreate Prefix) to use Microsoft's XAudio and "
+        "Fluorine's audio crash guard.");
+  } else {
+    // Keep the X3DAudio audio copy guard in place; DXSETUP or a manual repair
+    // can replace it. Never block a launch on it.
+    bool audioChanged = false;
+    QString audioSkipped, audioError;
+    if (!installAudioGuard(m_prefixPath,
+                           QCoreApplication::applicationDirPath() + "/audio-guard",
+                           audioChanged, audioSkipped, audioError)) {
+      MOBase::log::error("Audio crash guard not installed: {}", audioError);
+    } else if (!audioSkipped.isEmpty()) {
+      MOBase::log::warn("Audio crash guard not installed: {}", audioSkipped);
+    } else if (audioChanged) {
+      MOBase::log::info("Installed the audio crash guard (x3daudio1_7.dll) into the prefix");
+    }
   }
 
   if (m_useSteamDrm) {
@@ -984,6 +994,11 @@ bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
       QStringList() << "waitforexitandrun" << launchBinary << launchArguments;
   const QString targetAppId =
       m_steamAppId == 0 ? QString{} : QString::number(m_steamAppId);
+  // The Steam app id tells the game (and Proton's steam.exe bridge) that it
+  // was started by Steam. Only export it when Steam integration is on for this
+  // launch: a GOG/Epic game or a tool with integration off that sees a Steam
+  // id skips its own launcher/login (e.g. Cyberpunk's REDprelauncher).
+  const bool exportSteamAppId = m_useSteamDrm && m_steamAppId != 0;
   const QString inheritedSteamGameId =
       QProcessEnvironment::systemEnvironment().value("SteamGameId").trimmed();
   const QString launchSteamGameId =
@@ -1062,7 +1077,7 @@ bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
           containerCmd << QStringLiteral("PATH=%1:/usr/bin:/bin").arg(xrandrDir);
         }
       }
-      if (m_steamAppId != 0) {
+      if (exportSteamAppId) {
         containerCmd << QStringLiteral("STEAM_COMPAT_APP_ID=%1").arg(targetAppId)
                      << QStringLiteral("SteamAppId=%1").arg(targetAppId)
                      << QStringLiteral("SteamGameId=%1").arg(launchSteamGameId);
@@ -1071,7 +1086,12 @@ bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
 
       slrArgs << "--";
       slrArgs.append(containerCmd);
-      wrapProgram(m_wrapperCommands, runScript, slrArgs, program, arguments);
+      const QStringList runtimeWrapper = slrRuntimeWrapper();
+      if (!runtimeWrapper.isEmpty()) {
+        MOBase::log::info("SLR: runtime wrapper '{}'", runtimeWrapper.join(' '));
+      }
+      wrapProgram(m_wrapperCommands + runtimeWrapper, runScript, slrArgs, program,
+                  arguments);
     } else {
       MOBase::log::warn("SLR enabled but run script not found — launching without SLR");
       wrapProgram(m_wrapperCommands, protonScript, protonArgs, program, arguments);
@@ -1097,6 +1117,8 @@ bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
   if (!m_prefixPath.isEmpty()) {
     env.insert("WINEPREFIX", m_prefixPath);
   }
+  // Where the audio crash guard writes its reports.
+  env.insert("FLUORINE_AUDIO_LOG_DIR", fluorineDataDir() + "/logs/audio");
 
   const QString compatDataPath = compatDataPathFromPrefix(m_prefixPath);
   if (!compatDataPath.isEmpty()) {
@@ -1109,11 +1131,23 @@ bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
     env.insert("STEAM_COMPAT_CLIENT_INSTALL_PATH", steamPath);
   }
 
-  if (m_steamAppId != 0) {
+  // Drop ids inherited from Fluorine's own environment (e.g. when Fluorine
+  // itself was started from Steam) before deciding. Windows env lookups are
+  // case-insensitive, so clear every spelling, or a stale SteamAPPId would
+  // sit next to (or instead of) the one set below.
+  for (const QString& key : env.keys()) {
+    if (key.compare(QStringLiteral("SteamAppId"), Qt::CaseInsensitive) == 0 ||
+        key.compare(QStringLiteral("SteamGameId"), Qt::CaseInsensitive) == 0 ||
+        key == QStringLiteral("STEAM_COMPAT_APP_ID")) {
+      env.remove(key);
+    }
+  }
+  if (exportSteamAppId) {
     env.insert("STEAM_COMPAT_APP_ID", targetAppId);
     env.insert("SteamAppId", targetAppId);
     env.insert("SteamGameId", launchSteamGameId);
-
+  }
+  if (m_steamAppId != 0) {
     // Reuse Steam's pre-compiled shaders for this game. Done before the
     // wrapper/instance/executable variables are applied below, so an explicit
     // override of any cache variable still wins.

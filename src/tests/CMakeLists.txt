@@ -503,6 +503,28 @@ target_link_libraries(test_mount_path_utils PRIVATE
 add_test(NAME test_mount_path_utils COMMAND test_mount_path_utils)
 
 # ---------------------------------------------------------------------------
+# Prefix folder for game INI/settings files and the sLocalSavePath guard
+# ---------------------------------------------------------------------------
+add_executable(test_prefixinipaths EXCLUDE_FROM_ALL
+    test_prefixinipaths.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/prefixinipaths.cpp
+)
+set_target_properties(test_prefixinipaths PROPERTIES
+    AUTOMOC OFF
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(test_prefixinipaths PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/src
+)
+target_link_libraries(test_prefixinipaths PRIVATE
+    Qt6::Core
+    GTest::gtest
+    GTest::gtest_main
+)
+add_test(NAME test_prefixinipaths COMMAND test_prefixinipaths)
+
+# ---------------------------------------------------------------------------
 # Immutable runtime lookup/metadata index tests
 # ---------------------------------------------------------------------------
 add_executable(test_vfs_runtime_index EXCLUDE_FROM_ALL
@@ -854,7 +876,7 @@ add_executable(test_launch_environment EXCLUDE_FROM_ALL
     test_launch_environment.cpp
     ${CMAKE_SOURCE_DIR}/src/src/nativeprocess.cpp
     ${CMAKE_SOURCE_DIR}/src/src/processlifetime.cpp
-    ${CMAKE_SOURCE_DIR}/src/src/faudioruntime.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/audioruntime.cpp
     ${CMAKE_SOURCE_DIR}/src/src/protonlauncher.cpp
     ${CMAKE_SOURCE_DIR}/src/src/launchenvironment.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfsbackend.cpp)
@@ -887,13 +909,13 @@ target_link_libraries(test_pluginprocessregistry PRIVATE
     Qt6::Core GTest::gtest GTest::gtest_main Threads::Threads)
 add_test(NAME test_pluginprocessregistry COMMAND test_pluginprocessregistry)
 
-add_executable(test_faudioruntime EXCLUDE_FROM_ALL
-    test_faudioruntime.cpp
-    ${CMAKE_SOURCE_DIR}/src/src/faudioruntime.cpp)
-set_target_properties(test_faudioruntime PROPERTIES AUTOMOC OFF CXX_STANDARD 23)
-target_include_directories(test_faudioruntime PRIVATE ${CMAKE_SOURCE_DIR}/src/src)
-target_link_libraries(test_faudioruntime PRIVATE Qt6::Core GTest::gtest GTest::gtest_main)
-add_test(NAME test_faudioruntime COMMAND test_faudioruntime)
+add_executable(test_audioruntime EXCLUDE_FROM_ALL
+    test_audioruntime.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/audioruntime.cpp)
+set_target_properties(test_audioruntime PROPERTIES AUTOMOC OFF CXX_STANDARD 23)
+target_include_directories(test_audioruntime PRIVATE ${CMAKE_SOURCE_DIR}/src/src)
+target_link_libraries(test_audioruntime PRIVATE Qt6::Core GTest::gtest GTest::gtest_main)
+add_test(NAME test_audioruntime COMMAND test_audioruntime)
 
 add_executable(test_conflict_sorting EXCLUDE_FROM_ALL
     test_conflict_sorting.cpp
@@ -1168,7 +1190,7 @@ add_custom_target(fluorine-tests
             test_game_artwork test_settings_navigation test_fluorine_menu_bar
             test_library_setup_panel
             test_esptk_tes3 test_falloutnv_plugin_types test_bsatk_extraction test_executable_options test_steam_cloud
-            test_conflict_sorting test_launch_environment test_faudioruntime
+            test_conflict_sorting test_launch_environment test_audioruntime
             test_plugincompatibility test_pefileutils test_curatedguide
             test_metainiutils test_fomoddependency test_fomodpaths test_registry_ini test_persistentcookiejar test_fluorineupdater
             test_vfs_backend
@@ -1179,6 +1201,7 @@ add_custom_target(fluorine-tests
             test_vfs_file_ops
             test_shell_operations
             test_vfs_descriptor_cleanup test_vfs_inplace_writes test_mount_path_utils
+            test_prefixinipaths
             test_vfs_runtime_index
             test_gamebryo_save_compression
             test_game_save_migration test_gamepath
