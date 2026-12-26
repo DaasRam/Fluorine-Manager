@@ -82,9 +82,36 @@ void saveManualColumns(QMainWindow* window)
   for (auto it = manualHeaders.cbegin(); it != manualHeaders.cend(); ++it) {
     auto* tree = window->findChild<QTreeView*>(it.key());
     auto* header = tree->header();
-    check(header->restoreState(it.value()), "Restore tested manual widths for " + it.key());
+    if (it.key() == "modList") {
+      // ModListView keeps its own layout and only learns about widths the user
+      // sets, so set one the way a user does: drag the divider before Priority.
+      int priority = -1;
+      for (int i = 0; i < header->count(); ++i)
+        if (tree->model()->headerData(i, Qt::Horizontal).toString() == "Priority") priority = i;
+      const int before = priority >= 0 ? header->sectionSize(priority) : 0;
+      if (priority >= 0 && !header->isSectionHidden(priority)) {
+        const QPoint from(header->sectionViewportPosition(priority) - 1, header->height() / 2);
+        QTest::mouseMove(header->viewport(), from);
+        QTest::mousePress(header->viewport(), Qt::LeftButton, Qt::NoModifier, from);
+        QTest::mouseMove(header->viewport(), from - QPoint(40, 0));
+        QTest::mouseRelease(header->viewport(), Qt::LeftButton, Qt::NoModifier,
+                            from - QPoint(40, 0));
+        QApplication::processEvents();
+      }
+      check(priority >= 0 && header->sectionSize(priority) == before + 40,
+            QString("modList: dragging the divider before Priority widens it (%1 → %2 px)")
+                .arg(before).arg(priority >= 0 ? header->sectionSize(priority) : 0));
+      check(header->sectionResizeMode(0) == QHeaderView::Stretch,
+            "modList: Mod Name still fills the remaining width");
+    } else {
+      check(header->restoreState(it.value()), "Restore tested manual widths for " + it.key());
+    }
     QJsonArray widths;
-    for (int i = 0; i < header->count(); ++i) widths.append(header->sectionSize(i));
+    for (int i = 0; i < header->count(); ++i) {
+      // Mod Name stretches with the window, so its width is not a saved value.
+      const bool stretched = header->sectionResizeMode(i) == QHeaderView::Stretch;
+      widths.append(stretched ? -1 : header->sectionSize(i));
+    }
     expected.insert(it.key(), widths);
   }
   QFile file(output + "/manual-columns.json");
@@ -105,55 +132,11 @@ void checkRestoredColumns(QMainWindow* window)
     const auto widths = it.value().toArray();
     bool equal = widths.size() == header->count();
     for (int i = 0; i < header->count() && i < widths.size(); ++i)
-      equal &= header->sectionSize(i) == widths[i].toInt();
+      equal &= widths[i].toInt() < 0 || header->sectionSize(i) == widths[i].toInt();
     check(equal, it.key() + " retains every manual column width after reopening");
     check(!header->stretchLastSection(), it.key() + " keeps final-column stretch disabled after reopening");
   }
   finish();
-}
-
-void checkBethesdaPluginBlock(QMainWindow* window)
-{
-  QSettings settings(output + "/Desert Workshop/ModOrganizer.ini", QSettings::IniFormat);
-  check(settings.value("PluginPersistance/Bethesda Plugin Manager/enabled").toBool(),
-        "Existing setup retains its saved Bethesda Plugin Manager enabled setting");
-  auto* tabs = window->findChild<QTabWidget*>("tabWidget");
-  auto* plugins = window->findChild<QWidget*>("espTab");
-  check(tabs && plugins && tabs->indexOf(plugins) >= 0,
-        "Bethesda Plugin Manager did not replace the built-in Plugins tab");
-  if (tabs && plugins && tabs->indexOf(plugins) >= 0) {
-    tabs->setCurrentWidget(plugins);
-    check(tabs->currentWidget() == plugins,
-          "Selecting Plugins stays on the built-in page instead of Archives");
-  }
-
-  auto* action = window->findChild<QAction*>("actionSettings");
-  check(action != nullptr, "Settings action is available for compatibility checks");
-  if (!action) return;
-  QTimer::singleShot(100, window, [] {
-    auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
-    auto* list = dialog ? dialog->findChild<QTreeWidget*>("pluginsList") : nullptr;
-    auto* enabled = dialog ? dialog->findChild<QCheckBox*>("enabledCheckbox") : nullptr;
-    check(list && enabled, "Plugin settings expose the installed extensions");
-    if (list && enabled) {
-      const auto items = list->findItems("Bethesda Plugin Manager",
-                                         Qt::MatchExactly | Qt::MatchRecursive);
-      check(items.size() == 1, "Installed Bethesda Plugin Manager is detected");
-      if (items.size() == 1) {
-        list->setCurrentItem(items.front());
-        check(!enabled->isChecked() && !enabled->isEnabled(),
-              "Compatibility block disables Bethesda Plugin Manager and its enable checkbox");
-        check(enabled->toolTip().contains("workspace"),
-              "Plugin settings explain the workspace incompatibility");
-      }
-    }
-    if (dialog) dialog->reject();
-  });
-  action->trigger();
-  QTest::qWait(100);
-  check(QTest::qWaitFor([window] {
-    return window->isEnabled() && !QApplication::activeModalWidget();
-  }, 5000), "Workspace is interactive after inspecting the blocked plugin");
 }
 
 void exercise(QMainWindow* window)
@@ -162,7 +145,6 @@ void exercise(QMainWindow* window)
     checkRestoredColumns(window);
     return;
   }
-  checkBethesdaPluginBlock(window);
   window->resize(1300, 800);
   auto* tabs = window->findChild<QTabBar*>("workspaceTaskTabs");
   auto* mods = window->findChild<QAbstractItemView*>("modList");

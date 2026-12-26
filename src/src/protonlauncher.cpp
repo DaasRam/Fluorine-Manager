@@ -5,7 +5,6 @@
 #include "launchenvironment.h"
 #include "steamdetection.h"
 #include "slrmanager.h"
-#include "vfsbackend.h"
 #include "vdfparser.h"
 #include <cstdio>
 #include <optional>
@@ -849,23 +848,17 @@ ProtonLauncher& ProtonLauncher::setUseTerminal(bool useTerminal)
   return *this;
 }
 
+ProtonLauncher& ProtonLauncher::setProtonVerb(const QString& verb)
+{
+  m_protonVerb = verb;
+  return *this;
+}
+
 ProtonLauncher& ProtonLauncher::setSavesBindMount(const QString& source,
                                                    const QString& target)
 {
   m_bindMountSource = source.trimmed();
   m_bindMountTarget = target.trimmed();
-  return *this;
-}
-
-ProtonLauncher& ProtonLauncher::setUsvfsRequest(const QString& requestPath)
-{
-  m_usvfsRequestPath = requestPath;
-  return *this;
-}
-
-ProtonLauncher& ProtonLauncher::setUsvfsLog(const QString& logPath)
-{
-  m_usvfsLogPath = logPath;
   return *this;
 }
 
@@ -908,8 +901,22 @@ env::NativeProcess ProtonLauncher::launch() const
 
 bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
 {
-  if (m_binary.isEmpty() || m_protonPath.isEmpty()) {
+  const auto command = protonCommand();
+  if (!command) {
     return false;
+  }
+  return startWithEnv(command->program, command->arguments, command->workingDirectory,
+                      command->environment, process);
+}
+
+std::optional<ProtonLauncher::Command> ProtonLauncher::protonCommand() const
+{
+  if (!m_wrapperError.isEmpty()) {
+    MOBase::log::error("Invalid launch wrapper options: {}", m_wrapperError);
+    return std::nullopt;
+  }
+  if (m_binary.isEmpty() || m_protonPath.isEmpty()) {
+    return std::nullopt;
   }
 
   if (prefixUsesBundledFAudio(m_prefixPath)) {
@@ -917,21 +924,32 @@ bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
     MOBase::log::warn(
         "This prefix still uses the bundled FAudio audio runtime from an older "
         "Fluorine version, which is no longer supported. Recreate the prefix "
-        "(Settings > Proton > Recreate Prefix) to use Microsoft's XAudio and "
-        "Fluorine's audio crash guard.");
+        "(Settings > Proton > Recreate Prefix) to use Microsoft's XAudio.");
   } else {
-    // Keep the X3DAudio audio copy guard in place; DXSETUP or a manual repair
-    // can replace it. Never block a launch on it.
-    bool audioChanged = false;
-    QString audioSkipped, audioError;
-    if (!installAudioGuard(m_prefixPath,
-                           QCoreApplication::applicationDirPath() + "/audio-guard",
-                           audioChanged, audioSkipped, audioError)) {
-      MOBase::log::error("Audio crash guard not installed: {}", audioError);
-    } else if (!audioSkipped.isEmpty()) {
-      MOBase::log::warn("Audio crash guard not installed: {}", audioSkipped);
-    } else if (audioChanged) {
-      MOBase::log::info("Installed the audio crash guard (x3daudio1_7.dll) into the prefix");
+    // 0.4.1 nightlies wrapped X3DAudio1_7.dll in an audio guard. A prefix
+    // whose forwarding target was itself a guard hung every game that imports
+    // X3DAudio in Wine's loader. Go back to Microsoft's DLLs exactly as
+    // winetricks xact/xact_x64 install them. Never block a launch on it.
+    bool removedGuard = false;
+    QString audioError;
+    if (!removeAudioGuard(m_prefixPath, removedGuard, audioError)) {
+      MOBase::log::error("Could not remove the old audio guard: {}", audioError);
+    } else if (removedGuard) {
+      const QString workDir = fluorineDataDir() + "/tmp/xact";
+      const bool restored = extractRedistDlls(
+          fluorineDataDir() + "/bin/cabextract",
+          fluorineDataDir() + "/cache/directx9/directx_Jun2010_redist.exe", m_prefixPath,
+          workDir, winetricksXactComponents(), audioError);
+      QDir(workDir).removeRecursively();
+      if (restored) {
+        MOBase::log::info("Removed the old audio guard and restored Microsoft's "
+                          "XACT/X3DAudio DLLs in the prefix");
+      } else {
+        MOBase::log::warn("Removed the old audio guard, but could not restore "
+                          "Microsoft's X3DAudio ({}); Wine's builtin is used until "
+                          "the prefix is set up again",
+                          audioError);
+      }
     }
   }
 
@@ -944,54 +962,12 @@ bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
     protonScript = QDir(m_protonPath).filePath("proton");
   }
 
-  QString launchBinary = m_binary;
-  QStringList launchArguments = m_arguments;
-  QString usvfsBundlePath;
-  if (!m_usvfsRequestPath.isEmpty()) {
-    usvfsBundlePath = QDir(QCoreApplication::applicationDirPath())
-                          .filePath(QStringLiteral("usvfs"));
-    const QString helper =
-        QDir(usvfsBundlePath).filePath(QStringLiteral("fluorine-usvfs-launcher.exe"));
-    const QStringList requiredRuntime{
-        helper,
-        QDir(usvfsBundlePath).filePath(QStringLiteral("usvfs_x64.dll")),
-        QDir(usvfsBundlePath).filePath(QStringLiteral("usvfs_x86.dll")),
-        QDir(usvfsBundlePath).filePath(QStringLiteral("usvfs_proxy_x64.exe")),
-        QDir(usvfsBundlePath).filePath(QStringLiteral("usvfs_proxy_x86.exe")),
-        m_usvfsRequestPath,
-    };
-    QStringList missingRuntime;
-    for (const QString& path : requiredRuntime) {
-      if (!QFileInfo::exists(path)) missingRuntime.append(path);
-    }
-    if (!missingRuntime.isEmpty()) {
-      MOBase::log::error(
-          "USVFS launch requested but required files are missing: {}",
-          missingRuntime.join(QStringLiteral(", ")));
-      errno = ENOENT;
-      return false;
-    }
-    launchBinary = helper;
-    launchArguments = {toWinePath(m_usvfsRequestPath)};
-    if (!m_usvfsLogPath.isEmpty()) {
-      // Out-of-band log path: the helper opens this before parsing the
-      // request, so request-read failures land in the same file as the rest
-      // of the launch diagnostics.
-      launchArguments << toWinePath(m_usvfsLogPath);
-    }
-    MOBase::log::info("USVFS launch bridge: '{}' request='{}' target='{}'",
-                      helper, m_usvfsRequestPath, m_binary);
-    if (!m_usvfsLogPath.isEmpty()) {
-      MOBase::log::info("USVFS launch bridge log: '{}'", m_usvfsLogPath);
-    }
-  }
-
-  // Use "waitforexitandrun" instead of "run": this tells Proton to wait for
-  // any existing wineserver to shut down first, then launch the game.  This is
-  // what umu-launcher uses and ensures the previous session is fully cleaned up
-  // before starting a new one.
+  // Launches use "waitforexitandrun" instead of "run": this tells Proton to
+  // wait for any existing wineserver to shut down first, then launch the game.
+  // This is what umu-launcher uses and ensures the previous session is fully
+  // cleaned up before starting a new one. Tools run beside the game pass "run".
   const QStringList protonArgs =
-      QStringList() << "waitforexitandrun" << launchBinary << launchArguments;
+      QStringList() << m_protonVerb << m_binary << m_arguments;
   const QString targetAppId =
       m_steamAppId == 0 ? QString{} : QString::number(m_steamAppId);
   // The Steam app id tells the game (and Proton's steam.exe bridge) that it
@@ -1015,8 +991,7 @@ bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
   }
 
   QStringList pressureVesselImportantPaths;
-  pressureVesselImportantPaths << m_binary << launchBinary << m_usvfsRequestPath
-                               << m_usvfsLogPath << usvfsBundlePath << m_workingDir
+  pressureVesselImportantPaths << m_binary << m_workingDir
                                << m_gameDirectory << m_prefixPath << m_bindMountSource
                                << m_bindMountTarget;
 
@@ -1042,17 +1017,6 @@ bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
       }
       if (!m_prefixPath.isEmpty()) {
         slrArgs << QStringLiteral("--filesystem=%1").arg(m_prefixPath);
-      }
-      if (!usvfsBundlePath.isEmpty()) {
-        slrArgs << QStringLiteral("--filesystem=%1").arg(usvfsBundlePath);
-      }
-      if (!m_usvfsRequestPath.isEmpty()) {
-        slrArgs << QStringLiteral("--filesystem=%1")
-                       .arg(QFileInfo(m_usvfsRequestPath).absolutePath());
-      }
-      if (!m_usvfsLogPath.isEmpty()) {
-        slrArgs << QStringLiteral("--filesystem=%1")
-                       .arg(QFileInfo(m_usvfsLogPath).absolutePath());
       }
       // Expose the Proton installation directory — needed for
       // system-installed Protons (e.g. /usr/share/steam/compatibilitytools.d/)
@@ -1117,8 +1081,6 @@ bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
   if (!m_prefixPath.isEmpty()) {
     env.insert("WINEPREFIX", m_prefixPath);
   }
-  // Where the audio crash guard writes its reports.
-  env.insert("FLUORINE_AUDIO_LOG_DIR", fluorineDataDir() + "/logs/audio");
 
   const QString compatDataPath = compatDataPathFromPrefix(m_prefixPath);
   if (!compatDataPath.isEmpty()) {
@@ -1344,7 +1306,7 @@ bool ProtonLauncher::launchWithProton(env::NativeProcess& process) const
     wrapInTerminal(program, arguments);
   }
 
-  return startWithEnv(program, arguments, m_workingDir, env, process);
+  return Command{program, arguments, m_workingDir, env};
 }
 
 bool ProtonLauncher::launchDirect(env::NativeProcess& process) const

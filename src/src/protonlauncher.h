@@ -8,6 +8,7 @@
 #include <QString>
 #include <QStringList>
 #include <cstdint>
+#include <optional>
 #include <utility>
 
 class ProtonLauncher
@@ -42,6 +43,10 @@ public:
   ProtonLauncher& setStoreVariant(const QString& variant);
   ProtonLauncher& addEnvVar(const QString& key, const QString& value);
   ProtonLauncher& setUseTerminal(bool useTerminal);
+  // The Proton verb: "waitforexitandrun" (the default) waits for the prefix's
+  // previous Wine session to end first; "run" joins a session that is still
+  // running, for a tool started while the game runs.
+  ProtonLauncher& setProtonVerb(const QString& verb);
 
   // Bind-mount `source` over `target` inside a per-launch user+mount
   // namespace so the game's view of `target` redirects to `source`.  Used to
@@ -50,10 +55,6 @@ public:
   // Both paths must already exist before launch; the mount is torn down
   // automatically when the game process tree exits.
   ProtonLauncher& setSavesBindMount(const QString& source, const QString& target);
-  ProtonLauncher& setUsvfsRequest(const QString& requestPath);
-  // Diagnostics log for the USVFS helper; passed to it as a second argument
-  // so the helper can open the file before parsing the request.
-  ProtonLauncher& setUsvfsLog(const QString& logPath);
 
   // True iff the running kernel supports unprivileged user namespaces with
   // CAP_SYS_ADMIN so that `setSavesBindMount` will actually take effect.
@@ -61,6 +62,19 @@ public:
 
   // Launch dispatch: Proton -> Direct
   env::NativeProcess launch() const;
+
+  // What a Proton launch starts, for a caller that starts it itself (a
+  // plugin's own QProcess): the runtime container running Proton running the
+  // binary, with the launch environment. nullopt when no binary or Proton is
+  // set, or the wrapper options are invalid.
+  struct Command
+  {
+    QString program;
+    QStringList arguments;
+    QString workingDirectory;
+    QProcessEnvironment environment;
+  };
+  std::optional<Command> protonCommand() const;
 
 private:
   bool launchWithProton(env::NativeProcess& process) const;
@@ -114,10 +128,9 @@ private:
   QMap<QString, QString> m_executableEnvVars;
   QString m_wrapperError;
   bool m_useTerminal = false;
+  QString m_protonVerb = QStringLiteral("waitforexitandrun");
   QString m_bindMountSource;
   QString m_bindMountTarget;
-  QString m_usvfsRequestPath;
-  QString m_usvfsLogPath;
 };
 
 #endif  // PROTONLAUNCHER_H

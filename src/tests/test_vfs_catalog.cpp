@@ -1,9 +1,11 @@
 #include "vfs/vfscatalog.h"
 #include "vfs/permissionrepair.h"
-#include "usvfssnapshot.h"
 
 #include <gtest/gtest.h>
 #include <sqlite3.h>
+#ifdef FLUORINE_HAS_BSA_FFI
+#include <bsa_ffi.h>
+#endif
 
 #include <chrono>
 #include <algorithm>
@@ -749,169 +751,6 @@ TEST(VfsCatalog, UnreadableProviderSubdirectoryAbortsWithoutPruningCache)
   EXPECT_EQ(recovered.profile_root, initial.profile_root);
 }
 
-TEST(VfsCatalog, BuildsResolvedUsvfsSnapshotWithoutBaseOrSkippedFiles)
-{
-  TempRoot temp;
-  const fs::path data = temp.path() / "Data";
-  const fs::path modA = temp.path() / "ModA";
-  const fs::path modB = temp.path() / "ModB";
-  const fs::path overwrite = temp.path() / "overwrite";
-  writeFile(data / "base-only.txt", "base");
-  writeFile(modA / "meshes/actors/a.nif", "a");
-  writeFile(modA / "shared.txt", "lower");
-  writeFile(modA / ".git/ignored.txt", "ignored");
-  writeFile(modA / "hidden.mohidden", "ignored");
-  writeFile(modB / "shared.txt", "higher");
-  writeFile(overwrite / "generated/config.ini", "overwrite");
-
-  const auto catalog = VfsCatalog(temp.path() / "catalog.sqlite", VfsCatalogMode::VerifyContents).reconcileAndBuild(
-      data.string(), {{"Mod A", modA.string()}, {"Mod B", modB.string()}},
-      overwrite.string(), true);
-  const auto snapshot = buildUsvfsResolvedSnapshot(
-      catalog.tree, QString::fromStdString(data.string()),
-      {QStringLiteral(".mohidden")}, {QStringLiteral(".git")});
-
-  EXPECT_EQ(snapshot.fileCount, 3u);
-  EXPECT_EQ(snapshot.directoryCount, 3u);  // meshes, actors, generated
-  ASSERT_EQ(snapshot.mappings.size(), 6u);
-  EXPECT_TRUE(std::all_of(
-      snapshot.mappings.begin(),
-      snapshot.mappings.begin() + static_cast<std::ptrdiff_t>(snapshot.directoryCount),
-      [](const Mapping& mapping) { return mapping.isDirectory; }));
-
-  auto mappedSource = [&](const fs::path& relative) -> QString {
-    const QString destination =
-        QString::fromStdString((data / relative).string());
-    const auto found = std::find_if(
-        snapshot.mappings.begin(), snapshot.mappings.end(),
-        [&](const Mapping& mapping) { return mapping.destination == destination; });
-    return found == snapshot.mappings.end() ? QString{} : found->source;
-  };
-  EXPECT_TRUE(mappedSource("base-only.txt").isEmpty());
-  EXPECT_TRUE(mappedSource(".git/ignored.txt").isEmpty());
-  EXPECT_TRUE(mappedSource("hidden.mohidden").isEmpty());
-  EXPECT_EQ(mappedSource("shared.txt"),
-            QString::fromStdString((modB / "shared.txt").string()));
-  EXPECT_EQ(mappedSource("generated/config.ini"),
-            QString::fromStdString((overwrite / "generated/config.ini").string()));
-}
-
-TEST(VfsCatalog, DirectUsvfsSnapshotMatchesCatalogResolution)
-{
-  TempRoot temp;
-  const fs::path data = temp.path() / "Data";
-  const fs::path modA = temp.path() / "ModA";
-  const fs::path modB = temp.path() / "ModB";
-  const fs::path overwrite = temp.path() / "overwrite";
-  writeFile(data / "base-only.txt", "base");
-  writeFile(modA / "meshes/actors/a.nif", "a");
-  writeFile(modA / "shared.txt", "lower");
-  writeFile(modA / "meta.ini", "metadata");
-  writeFile(modA / ".git/ignored.txt", "ignored");
-  writeFile(modA / "hidden.mohidden", "ignored");
-  writeFile(modB / "shared.txt", "higher");
-  writeFile(overwrite / "generated/config.ini", "overwrite");
-
-  const MappingType mappings{
-      {QString::fromStdString(modA.string()),
-       QString::fromStdString(data.string()), true, false},
-      {QString::fromStdString(modB.string()),
-       QString::fromStdString(data.string()), true, false},
-      {QString::fromStdString(overwrite.string()),
-       QString::fromStdString(data.string()), true, true},
-  };
-  const auto catalog = VfsCatalog(temp.path() / "catalog.sqlite", VfsCatalogMode::VerifyContents).reconcileAndBuild(
-      data.string(), {{"Mod A", modA.string()}, {"Mod B", modB.string()}},
-      overwrite.string(), true);
-  const auto expected = buildUsvfsResolvedSnapshot(
-      catalog.tree, QString::fromStdString(data.string()),
-      {QStringLiteral(".mohidden")}, {QStringLiteral(".git")});
-  const auto direct = buildUsvfsResolvedSnapshotFromMappings(
-      mappings, QString::fromStdString(data.string()),
-      {QStringLiteral(".mohidden")}, {QStringLiteral(".git")});
-
-  ASSERT_EQ(direct.directoryCount, expected.directoryCount);
-  ASSERT_EQ(direct.fileCount, expected.fileCount);
-  ASSERT_EQ(direct.mappings.size(), expected.mappings.size());
-  for (std::size_t index = 0; index < direct.mappings.size(); ++index) {
-    EXPECT_EQ(direct.mappings[index].source, expected.mappings[index].source);
-    EXPECT_EQ(direct.mappings[index].destination,
-              expected.mappings[index].destination);
-    EXPECT_EQ(direct.mappings[index].isDirectory,
-              expected.mappings[index].isDirectory);
-  }
-}
-
-TEST(VfsCatalog, DirectUsvfsSnapshotHonorsDestinationSubdirectories)
-{
-  TempRoot temp;
-  const fs::path data = temp.path() / "Data";
-  const fs::path mod = temp.path() / "Mod";
-  writeFile(mod / "plugin.dll", "plugin");
-
-  const auto snapshot = buildUsvfsResolvedSnapshotFromMappings(
-      {{QString::fromStdString(mod.string()),
-        QString::fromStdString((data / "SKSE/Plugins").string()), true, false}},
-      QString::fromStdString(data.string()));
-
-  EXPECT_EQ(snapshot.fileCount, 1u);
-  const auto file = std::find_if(
-      snapshot.mappings.begin(), snapshot.mappings.end(),
-      [](const Mapping& mapping) { return !mapping.isDirectory; });
-  ASSERT_NE(file, snapshot.mappings.end());
-  EXPECT_EQ(file->source, QString::fromStdString((mod / "plugin.dll").string()));
-  EXPECT_EQ(file->destination,
-            QString::fromStdString((data / "SKSE/Plugins/plugin.dll").string()));
-}
-
-TEST(VfsCatalog, DirectUsvfsSnapshotReadsLiveProviderContents)
-{
-  TempRoot temp;
-  const fs::path data = temp.path() / "Data";
-  const fs::path mod = temp.path() / "Mod";
-  writeFile(mod / "old.txt", "old");
-  const MappingType mappings{{QString::fromStdString(mod.string()),
-                              QString::fromStdString(data.string()), true, false}};
-
-  const auto initial = buildUsvfsResolvedSnapshotFromMappings(
-      mappings, QString::fromStdString(data.string()));
-  EXPECT_EQ(initial.fileCount, 1u);
-
-  fs::remove(mod / "old.txt");
-  writeFile(mod / "new.txt", "new");
-  const auto refreshed = buildUsvfsResolvedSnapshotFromMappings(
-      mappings, QString::fromStdString(data.string()));
-  EXPECT_EQ(refreshed.fileCount, 1u);
-  EXPECT_TRUE(std::any_of(
-      refreshed.mappings.begin(), refreshed.mappings.end(),
-      [&](const Mapping& mapping) {
-        return !mapping.isDirectory &&
-               mapping.source == QString::fromStdString((mod / "new.txt").string());
-      }));
-  EXPECT_TRUE(std::none_of(
-      refreshed.mappings.begin(), refreshed.mappings.end(),
-      [&](const Mapping& mapping) {
-        return !mapping.isDirectory &&
-               mapping.source == QString::fromStdString((mod / "old.txt").string());
-      }));
-}
-
-TEST(VfsCatalog, ExtractsOnlyUniqueDataProvidersForUsvfsCatalog)
-{
-  const MappingType mappings{
-      {QStringLiteral("/mods/A"), QStringLiteral("/game/Data"), true, false},
-      {QStringLiteral("/mods/A"), QStringLiteral("/game/Data/Sub"), true, false},
-      {QStringLiteral("/overwrite"), QStringLiteral("/game/Data"), true, true},
-      {QStringLiteral("/profile/saves"), QStringLiteral("/docs/Saves"), true, true},
-      {QStringLiteral("/profile/plugins.txt"),
-       QStringLiteral("/game/Data/plugins.txt"), false, false},
-  };
-  const auto mods = usvfsCatalogModsFromMappings(
-      mappings, QStringLiteral("/game/Data"), QStringLiteral("/overwrite"));
-  ASSERT_EQ(mods.size(), 1u);
-  EXPECT_EQ(mods.front().second, "/mods/A");
-}
-
 TEST(VfsCatalog, MetadataDriftRehashesOnlyChangedFile)
 {
   TempRoot temp;
@@ -941,6 +780,111 @@ TEST(VfsCatalog, MetadataDriftRehashesOnlyChangedFile)
   EXPECT_EQ(progress.fingerprint_mtime_mismatches, 1u);
   EXPECT_EQ(progress.fingerprint_ctime_mismatches, 1u);
 }
+
+TEST(VfsCatalog, DeviceNumberChangeKeepsRowsAndRoots)
+{
+  // btrfs assigns subvolume device numbers at mount time, so st_dev differs
+  // between boots. That alone must not rewrite the catalog.
+  TempRoot temp;
+  const fs::path data = temp.path() / "Data";
+  const fs::path mod = temp.path() / "Mod";
+  const fs::path overwrite = temp.path() / "overwrite";
+  const fs::path database = temp.path() / "catalog.sqlite";
+  writeFile(data / "base.txt", "base");
+  writeFile(mod / "textures" / "a.dds", "mod");
+  fs::create_directories(overwrite);
+  const std::vector<std::pair<std::string, std::string>> mods = {
+      {"Mod", mod.string()}};
+
+  VfsCatalog catalog(database);
+  const auto first =
+      catalog.reconcileAndBuild(data.string(), mods, overwrite.string(), true);
+
+  sqlite3* db = nullptr;
+  ASSERT_EQ(sqlite3_open(database.c_str(), &db), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(db, "UPDATE catalog_files SET device=device+1000;",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  sqlite3_close(db);
+
+  VfsCatalogProgress progress;
+  const auto second = catalog.reconcileAndBuild(
+      data.string(), mods, overwrite.string(), true,
+      [&](const VfsCatalogProgress& value) { progress = value; });
+  EXPECT_EQ(progress.files_scanned, 2u);
+  EXPECT_EQ(progress.fingerprint_misses, 0u);
+  EXPECT_EQ(progress.catalog_rows_written, 0u);
+  EXPECT_EQ(progress.provider_roots_changed, 0u);
+  EXPECT_EQ(second.profile_root, first.profile_root);
+}
+
+TEST(VfsCatalog, ParallelScanKeepsPriorityAndFirstSpelling)
+{
+  TempRoot temp;
+  const fs::path data = temp.path() / "Data";
+  const fs::path overwrite = temp.path() / "overwrite";
+  writeFile(data / "Meshes" / "shared.nif", "base");
+  std::vector<std::pair<std::string, std::string>> mods;
+  // Enough providers to keep several scan workers busy at once.
+  for (int index = 0; index < 40; ++index) {
+    const fs::path mod = temp.path() / ("Mod" + std::to_string(index));
+    writeFile(mod / "MESHES" / "Shared.NIF", "mod " + std::to_string(index));
+    writeFile(mod / "meta.ini", "[General]");
+    writeFile(mod / "sub" / "meta.ini", "nested");
+    writeFile(mod / ("only" + std::to_string(index) + ".txt"), "x");
+    mods.emplace_back("Mod" + std::to_string(index), mod.string());
+  }
+  fs::create_directories(overwrite);
+
+  VfsCatalog catalog(temp.path() / "catalog.sqlite");
+  const auto result =
+      catalog.reconcileAndBuild(data.string(), mods, overwrite.string(), true);
+  const VfsNode* shared = result.tree.root.resolve({"meshes", "shared.nif"});
+  ASSERT_NE(shared, nullptr);
+  EXPECT_EQ(shared->file_info.origin, "Mod39");
+  // The base game's spelling stays visible; later providers only replace it.
+  bool sawMeshes = false;
+  for (const auto& [name, node] : result.tree.root.listChildren()) {
+    if (name == "Meshes") sawMeshes = node->is_directory;
+    EXPECT_NE(name, "MESHES");
+    EXPECT_NE(name, "meta.ini");
+  }
+  EXPECT_TRUE(sawMeshes);
+  EXPECT_NE(result.tree.root.resolve({"sub", "meta.ini"}), nullptr);
+  for (int index = 0; index < 40; ++index) {
+    EXPECT_NE(result.tree.root.resolve(
+                  {"only" + std::to_string(index) + ".txt"}),
+              nullptr);
+  }
+}
+
+#ifdef FLUORINE_HAS_BSA_FFI
+TEST(BsaFfi, HeaderListingMatchesFullArchiveReader)
+{
+  const fs::path fixture = fs::path(FLUORINE_TEST_SOURCE_DIR) /
+                           "libs/libbsarch/examples/test_read.bsa";
+  const auto list = [&](bool full) {
+    if (full) {
+      ::setenv("FLUORINE_BSA_FULL_LIST", "1", 1);
+    } else {
+      ::unsetenv("FLUORINE_BSA_FULL_LIST");
+    }
+    BsaFfiStringList names = bsa_ffi_list_files(fixture.c_str());
+    ::unsetenv("FLUORINE_BSA_FULL_LIST");
+    std::vector<std::string> out;
+    EXPECT_EQ(names.error, nullptr);
+    for (size_t index = 0; index < names.count; ++index) {
+      out.emplace_back(names.items[index]);
+    }
+    bsa_ffi_string_list_free(names);
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+  const auto header = list(false);
+  ASSERT_FALSE(header.empty());
+  EXPECT_EQ(header, list(true));
+}
+#endif
 
 TEST(VfsCatalog, CanonicalPathAliasesShareDatabaseAndCachedHashes)
 {
@@ -1179,7 +1123,7 @@ TEST(VfsCatalog, UpgradesVersionOneCatalogWithoutRehashing)
                 -1, &stmt, nullptr),
             SQLITE_OK);
   ASSERT_EQ(sqlite3_step(stmt), SQLITE_ROW);
-  EXPECT_EQ(sqlite3_column_int(stmt, 0), 6);
+  EXPECT_EQ(sqlite3_column_int(stmt, 0), 7);
   sqlite3_finalize(stmt);
   sqlite3_close(db);
 }

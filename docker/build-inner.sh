@@ -14,11 +14,6 @@ CMAKE_EXTRA_ARGS=()
 # absent source is still downloaded during the initial population step.
 CMAKE_EXTRA_ARGS+=("-DFETCHCONTENT_UPDATES_DISCONNECTED=ON")
 CMAKE_EXTRA_ARGS+=("-DMO2_ENABLE_WEBENGINE=ON")
-# Always set the runtime directory explicitly. CMake caches this PATH, so
-# omitting it after an experimental build would silently repackage that prior
-# candidate during a normal reference restore.
-CMAKE_EXTRA_ARGS+=(
-    "-DFLUORINE_USVFS_RUNTIME_DIR=${FLUORINE_USVFS_RUNTIME_DIR:-/opt/fluorine-usvfs}")
 if [ "${BUILD_MODE:-tarball}" = "test" ]; then
     CMAKE_EXTRA_ARGS+=("-DBUILD_TESTING=OFF" "-DBUILD_FLUORINE_TESTING=ON"
         "-DBUILD_PLUGIN_PYTHON_TESTS=ON")
@@ -69,9 +64,6 @@ cmake -S . -B build -G Ninja \
 "${BUILD_PY}" /src/docker/repair-ninja-deps.py build
 
 # CLF3 is downloaded and updated by Fluorine at installation time.
-
-# X3DAudio1_7.dll audio copy guard; its scanner tests run here.
-bash /src/docker/x3daudio-guard/build.sh /src/build/x3daudio-guard
 
 if [ "${BUILD_MODE:-tarball}" = "test" ]; then
     if [ -n "${BUILD_JOBS:-}" ]; then
@@ -144,44 +136,6 @@ fi
 cp -f "${RUNDIR}/ModOrganizer" "${OUT_DIR}/ModOrganizer-core"
 [ -f "${RUNDIR}/README-PORTABLE.txt" ] && cp -f "${RUNDIR}/README-PORTABLE.txt" "${OUT_DIR}/"
 [ -f "/src/src/fluorine-manager" ] && cp -f "/src/src/fluorine-manager" "${OUT_DIR}/"
-
-# Wine-side USVFS controller and pinned x64/x86 injection runtime.
-if [ -f "${RUNDIR}/usvfs/fluorine-usvfs-launcher.exe" ]; then
-    cp -a "${RUNDIR}/usvfs" "${OUT_DIR}/usvfs"
-    if [ -n "${FLUORINE_USVFS_PROVENANCE:-}" ]; then
-        if [ ! -f "${FLUORINE_USVFS_PROVENANCE}" ]; then
-            echo "ERROR: USVFS provenance file is missing: ${FLUORINE_USVFS_PROVENANCE}"
-            exit 1
-        fi
-        cp -f "${FLUORINE_USVFS_PROVENANCE}" \
-            "${OUT_DIR}/usvfs/fluorine-candidate-build.txt"
-    fi
-    cp -f /opt/fluorine-usvfs/LICENSE "${OUT_DIR}/licenses/usvfs-GPL-3.0.txt"
-else
-    echo "ERROR: Wine-side USVFS runtime was not built"
-    exit 1
-fi
-
-# X3DAudio1_7.dll audio copy guard, installed into prefixes over Microsoft's
-# X3DAudio (which it forwards to) after DXSETUP and on every launch.
-for audio_guard_dir in "${OUT_DIR}/audio-guard" "${RUNDIR}/audio-guard"; do
-    rm -rf "${audio_guard_dir}"
-    mkdir -p "${audio_guard_dir}"
-    cp -f /src/build/x3daudio-guard/x3daudio1_7.dll \
-        /src/build/x3daudio-guard/x3daudio1_7.dll.sha256 "${audio_guard_dir}/"
-done
-
-# Optional Fallout 4 1.10.163 tools. Keep installation into a game explicit;
-# only the audio guard above is managed automatically by Fluorine.
-FO4_TOOLS_SOURCE=/src/docker/fo4-audio-guard
-FO4_TOOLS_BUILD=/src/build/fo4-audio-guard
-FO4_TOOLS_OUT="${OUT_DIR}/tools/fo4-audio-guard"
-bash "${FO4_TOOLS_SOURCE}/build.sh" "${FO4_TOOLS_BUILD}"
-mkdir -p "${FO4_TOOLS_OUT}"
-cp -f "${FO4_TOOLS_BUILD}/FluorineAudioGuard.dll" "${FO4_TOOLS_OUT}/"
-cp -f "${FO4_TOOLS_SOURCE}/README.md" \
-    "${FO4_TOOLS_SOURCE}/index-sources.py" \
-    "${FO4_TOOLS_SOURCE}/repair-ba2-audio.py" "${FO4_TOOLS_OUT}/"
 
 # wrestool/icotool no longer needed — icon extraction is built into the C++ PE parser
 
@@ -318,6 +272,9 @@ SKIP_PATTERN="linux-vdso|ld-linux|libc\.so|libm\.so|libdl\.so|librt\.so|libpthre
 # GBM loads the host's Mesa/DRI backend and must match it too. Bundling the
 # builder's libgbm makes Wayland look for drivers under the builder's libdir.
 SKIP_PATTERN="${SKIP_PATTERN}|libGL\.so|libEGL|libGLX|libGLdispatch|libgbm|libdrm|libvulkan|libX11|libxcb|libwayland-client|libwayland-server|libwayland-cursor|libwayland-egl|libxkbcommon"
+# libOpenGL is the front end of the host's libGLdispatch. A bundled copy returns
+# nothing from glGetString, so Qt treats every context as OpenGL 2.0.
+SKIP_PATTERN="${SKIP_PATTERN}|libOpenGL\.so"
 # libpython — user provides via system Python; do not bundle.
 SKIP_PATTERN="${SKIP_PATTERN}|libpython"
 # OpenSSL should come from the host so we don't pin users to a stale TLS stack.
@@ -690,15 +647,45 @@ set -euo pipefail
 SELF="$(readlink -f "$0")"
 HERE="$(cd "$(dirname "$SELF")" && pwd)"
 
-# Save the original environment so game launches (Proton/Wine) can restore it.
-# Without this, our bundled LD_LIBRARY_PATH leaks into game processes and
-# causes library conflicts.
-export FLUORINE_ORIG_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
-export FLUORINE_ORIG_LD_PRELOAD="${LD_PRELOAD:-}"
-export FLUORINE_ORIG_PATH="${PATH}"
-export FLUORINE_ORIG_XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-export FLUORINE_ORIG_QT_PLUGIN_PATH="${QT_PLUGIN_PATH:-}"
-export FLUORINE_ORIG_QT_QPA_PLATFORMTHEME="${QT_QPA_PLATFORMTHEME:-}"
+# Save the original environment so child processes (games, xdg-open/kde-open,
+# tools) can restore it. Without this, our bundled LD_LIBRARY_PATH leaks into
+# them and they load our Qt and other libraries instead of the system's.
+#
+# When this launcher runs inside Fluorine's own environment (MO2_BASE_DIR set,
+# e.g. the in-app updater restarting through it), the current values are ours:
+# keep the originals the outer launcher saved. Either way, drop any folder of a
+# Fluorine bundle, which also repairs originals an older updater saved wrongly.
+fluorine_saved() {
+    local name="$1" orig="FLUORINE_ORIG_$1"
+    if [ -n "${MO2_BASE_DIR:-}" ] && [ -n "${!orig+x}" ]; then
+        printf '%s' "${!orig}"
+    else
+        printf '%s' "${!name-}"
+    fi
+}
+fluorine_strip_bundled() {
+    local entry kept=() parts=()
+    IFS=: read -r -a parts <<< "$1"
+    for entry in "${parts[@]}"; do
+        [ -n "$entry" ] || continue
+        case "$entry" in "$HERE"|"$HERE"/*) continue ;; esac
+        if [ -n "${MO2_BASE_DIR:-}" ]; then
+            case "$entry" in "$MO2_BASE_DIR"|"$MO2_BASE_DIR"/*) continue ;; esac
+        fi
+        kept+=("$entry")
+    done
+    local IFS=:
+    printf '%s' "${kept[*]}"
+}
+FLUORINE_SAVED_PATH="$(fluorine_strip_bundled "$(fluorine_saved PATH)")"
+FLUORINE_SAVED_XDG_DATA_DIRS="$(fluorine_saved XDG_DATA_DIRS)"
+export FLUORINE_ORIG_LD_LIBRARY_PATH="$(fluorine_strip_bundled "$(fluorine_saved LD_LIBRARY_PATH)")"
+export FLUORINE_ORIG_LD_PRELOAD="$(fluorine_saved LD_PRELOAD)"
+export FLUORINE_ORIG_PATH="${FLUORINE_SAVED_PATH:-/usr/local/bin:/usr/bin:/bin}"
+export FLUORINE_ORIG_XDG_DATA_DIRS="${FLUORINE_SAVED_XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export FLUORINE_ORIG_QT_PLUGIN_PATH="$(fluorine_strip_bundled "$(fluorine_saved QT_PLUGIN_PATH)")"
+export FLUORINE_ORIG_QT_QPA_PLATFORMTHEME="$(fluorine_saved QT_QPA_PLATFORMTHEME)"
+unset FLUORINE_SAVED_PATH FLUORINE_SAVED_XDG_DATA_DIRS
 
 # Clear any injected preload for the bundled Qt6 process. Game launches restore
 # the original value via FLUORINE_ORIG_LD_PRELOAD.
@@ -807,7 +794,8 @@ fi
 # from the installed directory or when the bundle version has not changed.
 # GBM must match the host's Mesa/DRI drivers; TLS uses the host OpenSSL runtime.
 # Fontconfig must also match the host configuration it parses.
-rm -f "${BIN_DST}"/lib/libgbm.so* \
+# libOpenGL must match the host's libGLdispatch.
+rm -f "${BIN_DST}"/lib/libgbm.so* "${BIN_DST}"/lib/libOpenGL.so* \
       "${BIN_DST}"/lib/libssl.so* "${BIN_DST}"/lib/libcrypto.so* \
       "${BIN_DST}"/lib/libfontconfig.so* 2>/dev/null || true
 # Retire partial NSS/NSPR bundles too, including copies from older installers.
@@ -921,6 +909,23 @@ if find "${OUT_DIR}/lib" -maxdepth 1 \
         \( -name 'libfontconfig.so' -o -name 'libfontconfig.so.*' \) \
         | grep -q .; then
     echo "ERROR: portable bundle unexpectedly staged libfontconfig" >&2
+    exit 1
+fi
+
+# Nothing shipped may need libOpenGL: it is not bundled, some distros package it
+# separately from libGL, and loading it first overrides the GL calls Qt makes.
+LIBOPENGL_USERS="$(
+    find "${OUT_DIR}" -type f \( -name '*.so' -o -name '*.so.*' \
+            -o -name ModOrganizer-core -o -name QtWebEngineProcess \) -print0 \
+        | while IFS= read -r -d '' elf; do
+            if readelf -d "${elf}" 2>/dev/null | grep -q 'NEEDED.*\[libOpenGL\.so'; then
+                echo "${elf}"
+            fi
+        done
+)"
+if [ -n "${LIBOPENGL_USERS}" ]; then
+    echo "ERROR: bundle files unexpectedly link libOpenGL:" >&2
+    echo "${LIBOPENGL_USERS}" >&2
     exit 1
 fi
 

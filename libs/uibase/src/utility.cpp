@@ -43,12 +43,14 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
 #include <QUrl>
 #include <QUuid>
 #include <QtDebug>
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <system_error>
 
@@ -298,6 +300,61 @@ bool shellDelete(const QStringList& fileNames, bool recycle, QWidget* dialog)
   return shellOpDelete(fileNames, recycle);
 }
 
+QProcessEnvironment hostProcessEnvironment()
+{
+  QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+
+  // Folders of the running bundle, for when no saved originals exist (the
+  // binary was started without the launcher) or they still contain ours.
+  QStringList bundled;
+  for (const QString& dir : {env.value(QStringLiteral("MO2_BASE_DIR")),
+                             QCoreApplication::applicationDirPath()}) {
+    if (!dir.isEmpty()) bundled.append(QDir::cleanPath(dir));
+  }
+  auto withoutBundled = [&bundled](const QString& list) {
+    QStringList kept;
+    for (const QString& entry : list.split(QLatin1Char(':'), Qt::SkipEmptyParts)) {
+      const QString clean = QDir::cleanPath(entry);
+      const bool ours = std::any_of(bundled.begin(), bundled.end(), [&](const QString& b) {
+        return clean == b || clean.startsWith(b + QLatin1Char('/'));
+      });
+      if (!ours) kept.append(entry);
+    }
+    return kept.join(QLatin1Char(':'));
+  };
+
+  // Restore what the launcher saved in FLUORINE_ORIG_*, and don't pass the
+  // saved copies on: a Fluorine started from that process must save its own.
+  for (const char* name : {"LD_LIBRARY_PATH", "LD_PRELOAD", "PATH", "XDG_DATA_DIRS",
+                           "QT_PLUGIN_PATH", "QT_QPA_PLATFORMTHEME"}) {
+    const QString var  = QString::fromLatin1(name);
+    const QString orig = QStringLiteral("FLUORINE_ORIG_") + var;
+    QString value      = env.contains(orig) ? env.value(orig) : env.value(var);
+    env.remove(orig);
+    if (var == QLatin1String("LD_LIBRARY_PATH") || var == QLatin1String("PATH") ||
+        var == QLatin1String("QT_PLUGIN_PATH")) {
+      value = withoutBundled(value);
+    }
+    if (value.isEmpty()) {
+      env.remove(var);
+    } else {
+      env.insert(var, value);
+    }
+  }
+  if (!env.contains(QStringLiteral("PATH"))) {
+    env.insert(QStringLiteral("PATH"), QStringLiteral("/usr/local/bin:/usr/bin:/bin"));
+  }
+
+  // Variables that only describe our bundle.
+  for (const char* name : {"QT_QPA_PLATFORM_PLUGIN_PATH", "QTWEBENGINEPROCESS_PATH",
+                           "QTWEBENGINE_RESOURCES_PATH", "QTWEBENGINE_LOCALES_PATH",
+                           "MO2_BASE_DIR", "MO2_PLUGINS_DIR", "MO2_LIBS_DIR",
+                           "MO2_PYTHON_DIR"}) {
+    env.remove(QString::fromLatin1(name));
+  }
+  return env;
+}
+
 namespace shell
 {
 
@@ -400,35 +457,16 @@ namespace shell
     }
   }
 
-  // Launch an external host process with bundled-runtime environment
-  // variables cleaned up, so tools like xdg-open/kde-open use the host's
-  // own libraries and Qt plugins instead of the ones we ship.
+  // Launch an external host process (xdg-open, kde-open, a custom browser
+  // command) in the environment Fluorine's launcher started from, so it uses the
+  // host's own libraries and Qt plugins instead of the ones we ship.
   static bool startDetachedHostProcess(const QString& program,
                                        const QStringList& args)
   {
     QProcess proc;
-    auto env = QProcessEnvironment::systemEnvironment();
-
-    // Restore original LD_LIBRARY_PATH (saved by the fluorine-manager launcher).
-    if (env.contains(QStringLiteral("FLUORINE_ORIG_LD_LIBRARY_PATH"))) {
-      const auto orig = env.value(QStringLiteral("FLUORINE_ORIG_LD_LIBRARY_PATH"));
-      if (orig.isEmpty())
-        env.remove(QStringLiteral("LD_LIBRARY_PATH"));
-      else
-        env.insert(QStringLiteral("LD_LIBRARY_PATH"), orig);
-    }
-
-    // Remove Qt/path variables pointing at our bundled runtime that would
-    // confuse host apps.
-    env.remove(QStringLiteral("QT_PLUGIN_PATH"));
-    env.remove(QStringLiteral("QT_QPA_PLATFORM_PLUGIN_PATH"));
-    env.remove(QStringLiteral("QTWEBENGINEPROCESS_PATH"));
-    env.remove(QStringLiteral("QTWEBENGINE_RESOURCES_PATH"));
-    env.remove(QStringLiteral("QTWEBENGINE_LOCALES_PATH"));
-
     proc.setProgram(program);
     proc.setArguments(args);
-    proc.setProcessEnvironment(env);
+    proc.setProcessEnvironment(hostProcessEnvironment());
     return proc.startDetached();
   }
 
@@ -788,6 +826,123 @@ QString normalizePathForWine(const QString& path)
 #endif
 }
 
+namespace
+{
+#ifndef _WIN32
+// An absolute Linux path a Windows program is meant to open or create: it
+// exists, or its parent folder does. "/" alone and switches such as "/force"
+// (whose parent would be "/") are not paths.
+bool isHostPathArgument(const QString& text)
+{
+  if (!text.startsWith('/') || text.size() < 2 || text.startsWith("//")) {
+    return false;
+  }
+  const QFileInfo info(text);
+  if (info.exists()) {
+    return true;
+  }
+  const QString parent = QDir::cleanPath(info.absolutePath());
+  return parent != QStringLiteral("/") && QFileInfo(parent).isDir();
+}
+#endif
+}  // namespace
+
+QStringList toWineArguments(const QStringList& arguments)
+{
+#ifdef _WIN32
+  return arguments;
+#else
+  static const QRegularExpression option(R"(^(--?[A-Za-z0-9][\w.-]*=)(/.*)$)");
+
+  QStringList converted;
+  converted.reserve(arguments.size());
+  for (const QString& argument : arguments) {
+    if (isHostPathArgument(argument)) {
+      converted.append(toWinePath(argument));
+      continue;
+    }
+    const auto match = option.match(argument);
+    if (match.hasMatch() && isHostPathArgument(match.captured(2))) {
+      converted.append(match.captured(1) + toWinePath(match.captured(2)));
+      continue;
+    }
+    converted.append(argument);
+  }
+  return converted;
+#endif
+}
+
+bool isWindowsProgram(const QString& path)
+{
+#ifdef _WIN32
+  Q_UNUSED(path);
+  return false;
+#else
+  static const QStringList suffixes = {QStringLiteral("exe"), QStringLiteral("bat"),
+                                       QStringLiteral("cmd"), QStringLiteral("com")};
+  const QFileInfo info(path);
+  return info.isFile() && suffixes.contains(info.suffix(), Qt::CaseInsensitive);
+#endif
+}
+
+namespace
+{
+struct WindowsProgramResolverSlot
+{
+  std::mutex mutex;
+  WindowsProgramResolver resolver;
+  const void* owner = nullptr;
+};
+
+WindowsProgramResolverSlot& windowsProgramResolverSlot()
+{
+  static WindowsProgramResolverSlot slot;
+  return slot;
+}
+}  // namespace
+
+void setWindowsProgramResolver(WindowsProgramResolver resolver, const void* owner)
+{
+  auto& slot = windowsProgramResolverSlot();
+  std::scoped_lock lock(slot.mutex);
+  slot.resolver = std::move(resolver);
+  slot.owner    = owner;
+}
+
+void clearWindowsProgramResolver(const void* owner)
+{
+  auto& slot = windowsProgramResolverSlot();
+  std::scoped_lock lock(slot.mutex);
+  if (slot.owner == owner) {
+    slot.resolver = {};
+    slot.owner    = nullptr;
+  }
+}
+
+std::optional<WindowsProgramCommand>
+resolveWindowsProgram(const QString& program, const QStringList& arguments,
+                      const QString& workingDirectory, QString* error)
+{
+  WindowsProgramResolver resolver;
+  {
+    auto& slot = windowsProgramResolverSlot();
+    std::scoped_lock lock(slot.mutex);
+    resolver = slot.resolver;
+  }
+
+  QString reason;
+  std::optional<WindowsProgramCommand> command;
+  if (resolver) {
+    command = resolver(program, arguments, workingDirectory, &reason);
+  } else {
+    reason = QStringLiteral("no instance is loaded to run Windows programs with");
+  }
+  if (!command && error != nullptr) {
+    *error = reason.isEmpty() ? QStringLiteral("unknown error") : reason;
+  }
+  return command;
+}
+
 #ifdef _WIN32
 QString ToString(const SYSTEMTIME& time)
 {
@@ -1038,16 +1193,12 @@ QIcon iconForExecutable(const QString& filePath)
 
 QString getFileVersion(QString const& filepath)
 {
-  // On Linux, there is no Windows PE file version. Return empty.
-  (void)filepath;
-  return "";
+  return peFileVersion(filepath);
 }
 
 QString getProductVersion(QString const& filepath)
 {
-  // On Linux, there is no Windows PE product version. Return empty.
-  (void)filepath;
-  return "";
+  return peProductVersion(filepath);
 }
 
 void deleteChildWidgets(QWidget* w)

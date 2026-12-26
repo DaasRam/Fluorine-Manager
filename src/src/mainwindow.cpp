@@ -46,7 +46,6 @@ along with Mod Organizer.  If not, see <http://www.gnu.org/licenses/>.
 #include "fluorineconfig.h"
 #include "setupchecks.h"
 #include "diagnosticreport.h"
-#include "vfsbackend.h"
 #include "guessedvalue.h"
 #include "imodinterface.h"
 #include "installationmanager.h"
@@ -863,13 +862,7 @@ void MainWindow::updateWindowTitle(const APIUserAccount& user)
 
 void MainWindow::resizeLists(bool pluginListCustom)
 {
-  // ensure the columns aren't so small you can't see them any more
-  for (int i = 0; i < ui->modList->header()->count(); ++i) {
-    if (ui->modList->header()->sectionSize(i) < 10) {
-      ui->modList->header()->resizeSection(i, 10);
-    }
-  }
-
+  // the mod list sizes its own columns, see ModListView::restoreState()
   if (!pluginListCustom) {
     // Keep names readable in the default layout. Metadata remains available
     // through the plugin header's column menu and saved layouts are untouched.
@@ -894,19 +887,7 @@ void MainWindow::resizeLists(bool pluginListCustom)
 
 void MainWindow::allowListResize()
 {
-  const bool stretchModNames = ui->modList->header()->sectionResizeMode(
-      ModList::COL_NAME) == QHeaderView::Stretch;
-  // allow resize on mod list
-  for (int i = 0; i < ui->modList->header()->count(); ++i) {
-    ui->modList->header()->setSectionResizeMode(i, QHeaderView::Interactive);
-  }
-  // Retain the saved last-section stretch setting. Re-enabling it for a
-  // custom layout would undo the user's manual Priority width on every start.
-  if (stretchModNames) {
-    ui->modList->header()->setStretchLastSection(false);
-    ui->modList->header()->setSectionResizeMode(ModList::COL_NAME,
-                                               QHeaderView::Stretch);
-  }
+  // the mod list's columns are always resizable, see ModListView
 
   // allow resize on plugin list
   const bool stretchPluginNames = !m_PluginListCustom ||
@@ -937,7 +918,8 @@ void MainWindow::updateStyle(const QString&)
       view->setFont(newFont);
       view->header()->resizeSections(QHeaderView::ResizeToContents);
     };
-    refresh(ui->modList);
+    ui->modList->setFont(newFont);
+    ui->modList->fitColumnsToContents();
     refresh(ui->espList);
     refresh(ui->dataTree);
     refresh(m_DownloadsTab->view());
@@ -1074,12 +1056,7 @@ void MainWindow::on_actionBalancedListLayout_triggered()
   ui->splitter->setSizes({width * 3 / 5, width * 2 / 5});
   QTimer::singleShot(0, this, &MainWindow::updateHeaderControls);
 
-  auto* modHeader = ui->modList->header();
-  modHeader->setStretchLastSection(false);
-  ui->modList->resizeColumnToContents(ModList::COL_CONFLICTFLAGS);
-  modHeader->setSectionResizeMode(ModList::COL_CONFLICTFLAGS,
-                                  QHeaderView::Interactive);
-  modHeader->setSectionResizeMode(ModList::COL_NAME, QHeaderView::Stretch);
+  ui->modList->fitColumnsToContents();
 
   m_PluginListCustom = false;
   resizeLists(false);
@@ -2397,10 +2374,6 @@ void MainWindow::processUpdates()
   settings.processUpdates(currentVersion, lastVersion);
 
   if (!settings.firstStart()) {
-    if (lastVersion < QVersionNumber(2, 1, 6)) {
-      ui->modList->header()->setSectionHidden(ModList::COL_NOTES, true);
-    }
-
     if (lastVersion < QVersionNumber(2, 2, 1)) {
       // hide new columns by default
       for (int i = DownloadList::COL_MODNAME; i < DownloadList::COL_COUNT; ++i) {
@@ -2620,6 +2593,40 @@ void MainWindow::on_startButton_clicked()
       .run();
 }
 
+QList<SetupCheckInputs::RootBuilderFolder> MainWindow::rootBuilderFolders() const
+{
+  // Same sources and order as Root Builder's deployment: overwrite, then
+  // enabled mods from highest priority down, each by its Root folder
+  // (matched case-insensitively).
+  auto rootOf = [](const QString& modPath) -> QString {
+    const QDir mod(modPath);
+    for (const QString& entry : mod.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+      if (entry.compare(QStringLiteral("root"), Qt::CaseInsensitive) == 0) {
+        return mod.filePath(entry);
+      }
+    }
+    return {};
+  };
+
+  QList<SetupCheckInputs::RootBuilderFolder> folders;
+  if (const QString root = rootOf(m_OrganizerCore.overwritePath()); !root.isEmpty()) {
+    folders.append({tr("Overwrite"), root});
+  }
+  const auto profile = m_OrganizerCore.currentProfile();
+  if (profile == nullptr) return folders;
+  const auto& byPriority = profile->getAllIndexesByPriority();
+  for (auto it = byPriority.rbegin(); it != byPriority.rend(); ++it) {
+    const unsigned int index = it->second;
+    if (index >= ModInfo::getNumMods() || !profile->modEnabled(index)) continue;
+    const ModInfo::Ptr mod = ModInfo::getByIndex(index);
+    if (mod->isBackup() || mod->isOverwrite() || mod->isForeign()) continue;
+    if (const QString root = rootOf(mod->absolutePath()); !root.isEmpty()) {
+      folders.append({QStringLiteral("'%1'").arg(mod->name()), root});
+    }
+  }
+  return folders;
+}
+
 SetupCheckInputs MainWindow::setupCheckInputs()
 {
   SetupCheckInputs input;
@@ -2638,34 +2645,15 @@ SetupCheckInputs MainWindow::setupCheckInputs()
   if (input.useProton.value_or(false)) input.steamRuntimeAvailable = isSlrInstalled();
 
   const QSettings settings(settingsFile, QSettings::IniFormat);
-  const auto configuredBackend = parseVfsBackend(
-      settings.value(kVfsBackendSetting, QStringLiteral("fuse")).toString());
+  if (settings.value(QStringLiteral("fluorine/vfs_root_builder"), true).toBool()) {
+    input.rootBuilderFolders = rootBuilderFolders();
+  }
   input.backendRequired = game == nullptr || game->usesVFS();
   if (!input.backendRequired) {
     input.effectiveBackendDescription = tr("Managed by the game");
     input.backendStatusDetail = tr("This game manages its own mod filesystem.");
-  } else if (!input.useProton.has_value()) {
-    input.effectiveBackendDescription = tr("Select a program");
-    input.backendStatusDetail = tr("The effective backend depends on the selected program.");
-  } else if (useUsvfsForLaunch(configuredBackend, *input.useProton)) {
-    input.effectiveBackendDescription = tr("USVFS (Windows programs)");
-    const QDir runtime(QDir(QCoreApplication::applicationDirPath()).filePath("usvfs"));
-    input.backendPrerequisitePath = runtime.absolutePath();
-    QStringList missing;
-    for (const auto* name : {"fluorine-usvfs-launcher.exe", "usvfs_x64.dll",
-                             "usvfs_x86.dll", "usvfs_proxy_x64.exe",
-                             "usvfs_proxy_x86.exe"}) {
-      const QFileInfo file(runtime.filePath(QString::fromLatin1(name)));
-      if (!file.isFile() || !file.isReadable()) missing.append(QString::fromLatin1(name));
-    }
-    input.backendPrerequisiteAvailable = missing.isEmpty();
-    input.backendStatusDetail = missing.isEmpty()
-        ? tr("Bundled USVFS files are present. Hooking is checked when launching.")
-        : tr("Missing or unreadable USVFS files: %1. Repair the app installation "
-             "or select FUSE in Compatibility.").arg(missing.join(", "));
   } else {
-    input.effectiveBackendDescription = configuredBackend == VfsBackend::Usvfs
-        ? tr("FUSE (native program override)") : tr("FUSE");
+    input.effectiveBackendDescription = tr("FUSE");
     input.backendPrerequisitePath = QStringLiteral("/dev/fuse");
     const QFileInfo device(input.backendPrerequisitePath);
     input.backendPrerequisiteAvailable =
@@ -2764,12 +2752,8 @@ void MainWindow::issueTriggered()
   }
   if (!inputs.backendRequired) {
     context.effective_backend = DiagnosticReportBackend::GameManaged;
-  } else if (inputs.useProton.has_value()) {
-    const QSettings settings(m_OrganizerCore.settings().filename(), QSettings::IniFormat);
-    const auto configured = parseVfsBackend(
-        settings.value(kVfsBackendSetting, QStringLiteral("fuse")).toString());
-    context.effective_backend = useUsvfsForLaunch(configured, *inputs.useProton)
-        ? DiagnosticReportBackend::Usvfs : DiagnosticReportBackend::Fuse;
+  } else {
+    context.effective_backend = DiagnosticReportBackend::Fuse;
   }
   for (const auto& row : SetupCheckModel::evaluate(inputs)) {
     auto availability = DiagnosticReportAvailability::Unknown;
@@ -4393,10 +4377,28 @@ void MainWindow::on_sortButton_clicked()
       .run();
 }
 
+// Files that Bethesda Plugin Manager keeps next to the load order. They are part
+// of its backups, but most profiles do not have them.
+static QStringList pluginPanelFiles(const QString& profilePath)
+{
+  QStringList files;
+  for (const auto& name :
+       {"plugingroups.txt", "pluginnotes.txt", "pluginignoredrecords.txt"}) {
+    files.append(QDir(profilePath).filePath(name));
+  }
+  return files;
+}
+
 void MainWindow::on_saveButton_clicked()
 {
   m_OrganizerCore.savePluginList();
   QDateTime const now = QDateTime::currentDateTime();
+  for (const auto& file :
+       pluginPanelFiles(m_OrganizerCore.currentProfile()->absolutePath())) {
+    if (QFileInfo::exists(file)) {
+      createBackup(file, now);
+    }
+  }
   if (createBackup(m_OrganizerCore.currentProfile()->getPluginsFileName(), now) &&
       createBackup(m_OrganizerCore.currentProfile()->getLoadOrderFileName(), now) &&
       createBackup(m_OrganizerCore.currentProfile()->getLockedOrderFileName(), now)) {
@@ -4420,15 +4422,18 @@ QString MainWindow::queryRestore(const QString& filePath)
   QRegularExpression const exp3(
       QRegularExpression::anchoredPattern(pluginFileInfo.fileName() + "\\.(.*)"));
   // Each restore button gets a sibling trash button that deletes the backup
-  // companion files (Plugins.txt.<ts>, loadorder.txt.<ts>, lockedorder.txt.<ts>).
+  // companion files (Plugins.txt.<ts>, loadorder.txt.<ts>, lockedorder.txt.<ts>
+  // and those of the plugin panel).
   const QString loadOrderName =
       m_OrganizerCore.currentProfile()->getLoadOrderFileName();
   const QString lockedName =
       m_OrganizerCore.currentProfile()->getLockedOrderFileName();
-  auto deleteBackupSet = [filePath, loadOrderName, lockedName](
-                             const QString& suffix) -> bool {
+  const QStringList backupSet =
+      QStringList{filePath, loadOrderName, lockedName} +
+      pluginPanelFiles(m_OrganizerCore.currentProfile()->absolutePath());
+  auto deleteBackupSet = [backupSet](const QString& suffix) -> bool {
     bool ok = true;
-    for (const QString& base : {filePath, loadOrderName, lockedName}) {
+    for (const QString& base : backupSet) {
       const QString candidate = base + "." + suffix;
       if (QFile::exists(candidate) && !QFile::remove(candidate)) {
         MOBase::log::warn("failed to delete backup file '{}'",
@@ -4486,10 +4491,19 @@ void MainWindow::on_restoreButton_clicked()
   if (!choice.isEmpty()) {
     QString const loadOrderName = m_OrganizerCore.currentProfile()->getLoadOrderFileName();
     QString const lockedName    = m_OrganizerCore.currentProfile()->getLockedOrderFileName();
-    if (!shellCopy(QStringList{pluginName + "." + choice,
-                               loadOrderName + "." + choice,
-                               lockedName + "." + choice},
-                   QStringList{pluginName, loadOrderName, lockedName}, this)) {
+    QStringList files{pluginName, loadOrderName, lockedName};
+    // A backup from before these files existed says nothing about them.
+    for (const auto& file :
+         pluginPanelFiles(m_OrganizerCore.currentProfile()->absolutePath())) {
+      if (QFileInfo::exists(file + "." + choice)) {
+        files.append(file);
+      }
+    }
+    QStringList backups;
+    for (const auto& file : files) {
+      backups.append(file + "." + choice);
+    }
+    if (!shellCopy(backups, files, this)) {
 
       const auto e = errno;
 

@@ -23,17 +23,19 @@ Steam startup for that executable, including Proton's Steam integration.
 The option defaults to enabled for existing and new executables; the instance's
 Steam DRM setting still applies.
 
-## Virtual Filesystem Backends
-
-FUSE remains the default. Each instance can optionally use the experimental
-USVFS backend for Wine/Proton executables from **Settings > Compatibility > VFS**.
-Native Linux launches still use FUSE, and games such as OpenMW that provide
-their own VFS are unchanged.
-
 ## Installing and Running
 Download the latest zip from the [releases](https://github.com/SulfurNitride/Fluorine-Manager/releases) and after you download it.
 
 You are able to run it with this command: `./fluorine-manager` or by double-clicking it.
+
+Or use the installer script, which downloads the latest Stable or Nightly build
+from GitHub, installs it to `~/.local/share/fluorine/bin` and adds a menu entry.
+Run it again at any time to update:
+
+```bash
+bash fluorine-installer.sh            # asks which channel
+bash fluorine-installer.sh --nightly  # or --stable; --help for all options
+```
 
 Before running Windows games or tools, open **Settings > Compatibility**, select
 a Proton version, and click **Set up now**. This creates the Wine prefix

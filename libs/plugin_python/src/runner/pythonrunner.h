@@ -2,6 +2,7 @@
 #define PYTHONRUNNER_H
 
 #include <filesystem>
+#include <functional>
 #include <memory>
 
 #include <QList>
@@ -36,6 +37,18 @@ namespace mo2::python {
         // add a native extension/library search path
         //
         virtual void addDllSearchPath(std::filesystem::path const& dllPath) = 0;
+
+        // make plugins' file access (os, io, pathlib, open) case-insensitive inside
+        // the folders roots() returns, as it is on Windows; see fluorine_casefold.py
+        //
+        virtual void
+        enableCaseInsensitivePaths(std::function<QStringList()> roots) = 0;
+
+        // run the Windows programs plugins start with QProcess or subprocess
+        // through the application's resolver (MOBase::resolveWindowsProgram),
+        // i.e. through Proton; see fluorine_winexe.py
+        //
+        virtual void enableWindowsPrograms() = 0;
 
         // check if the runner has been initialized, i.e., initialize() has been
         // called and succeeded

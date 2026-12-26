@@ -2,6 +2,7 @@
 #define FUSECONNECTOR_H
 
 #include "envdump.h"
+#include "vfs/longpaths.h"
 #include "vfs/mo2filesystem.h"
 #include "vfs/stagingpromotion.h"
 #include "vfs/vfsindex.h"
@@ -69,6 +70,11 @@ public:
   void discardStagingOnUnmount();
   bool isMounted() const;
 
+  // Files in the last mounted or rebuilt tree that exceed Windows' MAX_PATH, and
+  // the log that lists them (present only while there are any).
+  const std::vector<LongPathGroup>& longPaths() const { return m_longPaths; }
+  static QString longPathsLog();
+
   void rebuild(const std::vector<std::pair<std::string, std::string>>& mods,
                const QString& overwrite_dir, const QString& data_dir_name);
 
@@ -88,9 +94,6 @@ public:
   void setRootBuilderEnabled(bool enabled, const std::string& storageDir = {});
   void deployRootFiles(
       const std::vector<std::pair<std::string, std::string>>& mods);
-  // Deploy only the backend-independent Root/ payload for an upcoming USVFS
-  // session. The normal FUSE update path performs this as part of mount().
-  void prepareRootFilesForUsvfs(const MappingType& mapping);
   void clearRootFiles();
 
 private:
@@ -113,6 +116,7 @@ private:
 
   std::vector<std::pair<std::string, std::string>> m_lastMods;
   std::vector<std::string> m_pluginLoadOrder;
+  std::vector<LongPathGroup> m_longPaths;
   VfsIndexPublicationContext m_indexPublicationContext;
   std::optional<VfsCatalogProgress> m_lastCatalogProgress;
   std::optional<VfsIndexPublicationResult> m_lastIndexPublication;

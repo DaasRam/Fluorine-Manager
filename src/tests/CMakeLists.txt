@@ -100,6 +100,15 @@ target_link_libraries(test_falloutnv_plugin_types PRIVATE
     mo2::esptk mo2::uibase Qt6::Widgets bsplugins ZLIB::ZLIB GTest::gtest_main)
 add_test(NAME test_falloutnv_plugin_types COMMAND test_falloutnv_plugin_types)
 
+add_executable(test_bsplugins_panel EXCLUDE_FROM_ALL test_bsplugins_panel.cpp)
+set_target_properties(test_bsplugins_panel PROPERTIES AUTOMOC OFF CXX_STANDARD 23)
+target_compile_options(test_bsplugins_panel PRIVATE
+    "SHELL:-idirafter ${CMAKE_SOURCE_DIR}/libs/uibase/include/uibase"
+    "SHELL:-idirafter ${CMAKE_SOURCE_DIR}/libs/uibase/include/uibase/game_features")
+target_link_libraries(test_bsplugins_panel PRIVATE
+    mo2::uibase Qt6::Widgets bsplugins ZLIB::ZLIB GTest::gtest)
+add_test(NAME test_bsplugins_panel COMMAND test_bsplugins_panel)
+
 # ---------------------------------------------------------------------------
 # BSA/BA2 extraction path normalization tests
 # ---------------------------------------------------------------------------
@@ -166,6 +175,37 @@ target_link_libraries(test_pefileutils PRIVATE
 add_test(NAME test_pefileutils COMMAND test_pefileutils)
 
 # ---------------------------------------------------------------------------
+# The launcher's saved environment for host programs (#227)
+# ---------------------------------------------------------------------------
+add_executable(test_hostprocessenvironment EXCLUDE_FROM_ALL test_hostprocessenvironment.cpp)
+set_target_properties(test_hostprocessenvironment PROPERTIES
+    AUTOMOC OFF CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+target_link_libraries(test_hostprocessenvironment PRIVATE Qt6::Core mo2::uibase GTest::gtest)
+add_test(NAME test_hostprocessenvironment COMMAND test_hostprocessenvironment)
+
+# ---------------------------------------------------------------------------
+# PE version resources behind mobase.getFileVersion / getProductVersion
+# ---------------------------------------------------------------------------
+add_executable(test_peversion EXCLUDE_FROM_ALL
+    test_peversion.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/iconextractor.cpp
+)
+set_target_properties(test_peversion PROPERTIES
+    AUTOMOC OFF
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(test_peversion PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/src
+)
+target_link_libraries(test_peversion PRIVATE
+    Qt6::Core
+    GTest::gtest
+    GTest::gtest_main
+)
+add_test(NAME test_peversion COMMAND test_peversion)
+
+# ---------------------------------------------------------------------------
 # Curated guide recipe validation and resumable state journal
 # ---------------------------------------------------------------------------
 add_executable(test_curatedguide EXCLUDE_FROM_ALL
@@ -202,12 +242,10 @@ target_link_libraries(test_curatedguide PRIVATE
 add_test(NAME test_curatedguide COMMAND test_curatedguide)
 
 # ---------------------------------------------------------------------------
-# Per-instance FUSE/USVFS selection and Wine launch-request serialization
+# FUSE mount options and /etc/fuse.conf permission setup
 # ---------------------------------------------------------------------------
 add_executable(test_vfs_backend EXCLUDE_FROM_ALL
     test_vfs_backend.cpp
-    ${CMAKE_SOURCE_DIR}/src/src/vfsbackend.cpp
-    ${CMAKE_SOURCE_DIR}/src/src/usvfsrequest.cpp
 )
 set_target_properties(test_vfs_backend PROPERTIES
     AUTOMOC OFF
@@ -284,6 +322,28 @@ target_link_libraries(test_fomodpaths PRIVATE
     GTest::gtest_main
 )
 add_test(NAME test_fomodpaths COMMAND test_fomodpaths)
+
+# The real wizard dialog, including restoring choices for a FOMOD review.
+file(GLOB FOMOD_DIALOG_SOURCES CONFIGURE_DEPENDS
+    ${CMAKE_SOURCE_DIR}/libs/installer_fomod/src/*.cpp
+    ${CMAKE_SOURCE_DIR}/libs/installer_fomod/src/*.h
+    ${CMAKE_SOURCE_DIR}/libs/installer_fomod/src/*.ui
+    ${CMAKE_SOURCE_DIR}/libs/installer_fomod/src/*.qrc)
+add_executable(test_fomoddialog EXCLUDE_FROM_ALL
+    test_fomoddialog.cpp ${FOMOD_DIALOG_SOURCES})
+set_target_properties(test_fomoddialog PROPERTIES
+    AUTOMOC ON AUTOUIC ON AUTORCC ON
+    CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+target_compile_options(test_fomoddialog PRIVATE
+    "SHELL:-idirafter ${CMAKE_SOURCE_DIR}/libs/uibase/include/uibase")
+set_property(TARGET test_fomoddialog APPEND PROPERTY AUTOMOC_MOC_OPTIONS
+    "-I${CMAKE_SOURCE_DIR}/libs/uibase/include/uibase")
+target_include_directories(test_fomoddialog PRIVATE
+    ${CMAKE_SOURCE_DIR}/libs/installer_fomod/src)
+target_link_libraries(test_fomoddialog PRIVATE
+    mo2::uibase Qt6::Widgets GTest::gtest)
+add_test(NAME test_fomoddialog COMMAND test_fomoddialog)
+set_tests_properties(test_fomoddialog PROPERTIES TIMEOUT 30)
 
 add_executable(test_registry_ini EXCLUDE_FROM_ALL test_registry_ini.cpp)
 set_target_properties(test_registry_ini PROPERTIES AUTOMOC OFF CXX_STANDARD 23)
@@ -456,6 +516,7 @@ add_test(NAME test_vfs_descriptor_cleanup COMMAND test_vfs_descriptor_cleanup)
 add_executable(test_vfs_inplace_writes EXCLUDE_FROM_ALL
     test_vfs_inplace_writes.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfs/mo2filesystem.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/openfilelimit.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfs/inodetable.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfs/openfilecleanup.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfs/overwritemanager.cpp
@@ -479,6 +540,27 @@ target_link_libraries(test_vfs_inplace_writes PRIVATE
     GTest::gtest_main
 )
 add_test(NAME test_vfs_inplace_writes COMMAND test_vfs_inplace_writes)
+
+# ---------------------------------------------------------------------------
+# RLIMIT_NOFILE is raised toward the hard limit at startup
+# ---------------------------------------------------------------------------
+add_executable(test_openfilelimit EXCLUDE_FROM_ALL
+    test_openfilelimit.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/openfilelimit.cpp
+)
+set_target_properties(test_openfilelimit PROPERTIES
+    AUTOMOC OFF
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(test_openfilelimit PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/src
+)
+target_link_libraries(test_openfilelimit PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+)
+add_test(NAME test_openfilelimit COMMAND test_openfilelimit)
 
 # ---------------------------------------------------------------------------
 # FUSE mount path alias detection used by stale-mount recovery
@@ -615,12 +697,32 @@ target_link_libraries(test_vfs_index PRIVATE
 )
 add_test(NAME test_vfs_index COMMAND test_vfs_index)
 
+# Files whose Windows path exceeds MAX_PATH, grouped by mod
+add_executable(test_longpaths EXCLUDE_FROM_ALL
+    test_longpaths.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/vfs/longpaths.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/vfs/vfstree.cpp
+)
+set_target_properties(test_longpaths PROPERTIES
+    AUTOMOC OFF
+    CXX_STANDARD 23
+    CXX_STANDARD_REQUIRED ON
+)
+target_include_directories(test_longpaths PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/src
+)
+target_link_libraries(test_longpaths PRIVATE
+    utf8proc
+    GTest::gtest
+    GTest::gtest_main
+)
+add_test(NAME test_longpaths COMMAND test_longpaths)
+
 # ---------------------------------------------------------------------------
 # Persistent VFS catalog / BLAKE3 verification tests
 # ---------------------------------------------------------------------------
 add_executable(test_vfs_catalog EXCLUDE_FROM_ALL
     test_vfs_catalog.cpp
-    ${CMAKE_SOURCE_DIR}/src/src/usvfssnapshot.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfs/vfscatalog.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfs/vfstree.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfs/permissionrepair.cpp
@@ -705,6 +807,7 @@ if(TARGET runner AND TARGET mobase)
 add_executable(test_python_module_switch EXCLUDE_FROM_ALL
     ${CMAKE_SOURCE_DIR}/libs/plugin_python/tests/runner/main.cpp
     ${CMAKE_SOURCE_DIR}/libs/plugin_python/tests/runner/test_module_switch.cpp
+    ${CMAKE_SOURCE_DIR}/libs/plugin_python/tests/runner/test_casefold.cpp
 )
 set_target_properties(test_python_module_switch PROPERTIES
     AUTOMOC OFF
@@ -878,8 +981,7 @@ add_executable(test_launch_environment EXCLUDE_FROM_ALL
     ${CMAKE_SOURCE_DIR}/src/src/processlifetime.cpp
     ${CMAKE_SOURCE_DIR}/src/src/audioruntime.cpp
     ${CMAKE_SOURCE_DIR}/src/src/protonlauncher.cpp
-    ${CMAKE_SOURCE_DIR}/src/src/launchenvironment.cpp
-    ${CMAKE_SOURCE_DIR}/src/src/vfsbackend.cpp)
+    ${CMAKE_SOURCE_DIR}/src/src/launchenvironment.cpp)
 find_package(Boost CONFIG REQUIRED COMPONENTS program_options)
 set_target_properties(test_launch_environment PROPERTIES AUTOMOC OFF CXX_STANDARD 23)
 target_include_directories(test_launch_environment PRIVATE ${CMAKE_SOURCE_DIR}/src/src)
@@ -1063,6 +1165,17 @@ add_test(NAME test_desktop_portable_policy
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_desktop_portable_policy.py)
 add_test(NAME test_executable_shortcut_surface
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_executable_shortcut_surface.py)
+add_test(NAME test_plugin_casefold
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_plugin_casefold.py)
+add_test(NAME test_plugin_winexe
+    COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/test_plugin_winexe.py)
+
+add_executable(test_windowsprograms EXCLUDE_FROM_ALL test_windowsprograms.cpp)
+set_target_properties(test_windowsprograms PROPERTIES
+    AUTOMOC OFF CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+target_link_libraries(test_windowsprograms PRIVATE
+    Qt6::Core mo2::uibase GTest::gtest GTest::gtest_main)
+add_test(NAME test_windowsprograms COMMAND test_windowsprograms)
 
 add_executable(test_logredaction EXCLUDE_FROM_ALL test_logredaction.cpp)
 set_target_properties(test_logredaction PROPERTIES
@@ -1189,10 +1302,10 @@ add_custom_target(fluorine-tests
             test_nativeprocess test_pluginprocessregistry
             test_game_artwork test_settings_navigation test_fluorine_menu_bar
             test_library_setup_panel
-            test_esptk_tes3 test_falloutnv_plugin_types test_bsatk_extraction test_executable_options test_steam_cloud
+            test_esptk_tes3 test_falloutnv_plugin_types test_bsplugins_panel test_bsatk_extraction test_executable_options test_steam_cloud
             test_conflict_sorting test_launch_environment test_audioruntime
-            test_plugincompatibility test_pefileutils test_curatedguide
-            test_metainiutils test_fomoddependency test_fomodpaths test_registry_ini test_persistentcookiejar test_fluorineupdater
+            test_plugincompatibility test_pefileutils test_peversion test_hostprocessenvironment test_windowsprograms test_curatedguide
+            test_metainiutils test_fomoddependency test_fomodpaths test_fomoddialog test_registry_ini test_persistentcookiejar test_fluorineupdater
             test_vfs_backend
             test_fluorineconfigownership
             test_prefixsymlinks
@@ -1200,12 +1313,12 @@ add_custom_target(fluorine-tests
             test_external_dir_mapping test_portablelauncherscript test_xdgpaths
             test_vfs_file_ops
             test_shell_operations
-            test_vfs_descriptor_cleanup test_vfs_inplace_writes test_mount_path_utils
+            test_vfs_descriptor_cleanup test_vfs_inplace_writes test_openfilelimit test_mount_path_utils
             test_prefixinipaths
             test_vfs_runtime_index
             test_gamebryo_save_compression
             test_game_save_migration test_gamepath
-            test_vfs_catalog test_vfs_index
+            test_vfs_catalog test_vfs_index test_longpaths
             test_staging_promotion test_clf3_nxm_broker test_clf3_install
             test_openmw_settings test_openmw_settings_tab)
     if(TARGET test_python_module_switch)
@@ -1363,12 +1476,26 @@ add_test(NAME test_resizableheaderview COMMAND test_resizableheaderview)
 set_tests_properties(test_resizableheaderview PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 add_dependencies(fluorine-tests test_resizableheaderview)
 
+add_executable(test_modlistcolumnlayout EXCLUDE_FROM_ALL
+    test_modlistcolumnlayout.cpp ${CMAKE_SOURCE_DIR}/src/src/modlistcolumnlayout.cpp)
+set_target_properties(test_modlistcolumnlayout PROPERTIES AUTOMOC OFF CXX_STANDARD 23)
+target_include_directories(test_modlistcolumnlayout PRIVATE ${CMAKE_SOURCE_DIR}/src/src)
+target_link_libraries(test_modlistcolumnlayout PRIVATE Qt6::Core GTest::gtest_main)
+add_test(NAME test_modlistcolumnlayout COMMAND test_modlistcolumnlayout)
+add_dependencies(fluorine-tests test_modlistcolumnlayout)
+
 # Explicit opt-in visual/integration probe for a temporary packaged setup. No
 # install rule: this helper is not part of the application distribution.
 add_library(workspace_smoke_probe SHARED EXCLUDE_FROM_ALL workspace_smoke_probe.cpp)
 target_link_libraries(workspace_smoke_probe PRIVATE Qt6::Widgets Qt6::Test)
 set_target_properties(workspace_smoke_probe PROPERTIES CXX_STANDARD 23)
 add_dependencies(fluorine-tests workspace_smoke_probe)
+
+add_library(plugin_panel_smoke_probe SHARED EXCLUDE_FROM_ALL
+    plugin_panel_smoke_probe.cpp)
+target_link_libraries(plugin_panel_smoke_probe PRIVATE Qt6::Widgets Qt6::Test)
+set_target_properties(plugin_panel_smoke_probe PROPERTIES CXX_STANDARD 23)
+add_dependencies(fluorine-tests plugin_panel_smoke_probe)
 
 add_executable(test_installprogressview EXCLUDE_FROM_ALL
     test_installprogressview.cpp
@@ -1407,7 +1534,6 @@ add_dependencies(fluorine-tests management_smoke_probe)
 # assertions or part of the shipped application.
 add_executable(benchmark_vfs_cache_reuse EXCLUDE_FROM_ALL
     benchmark_vfs_cache_reuse.cpp
-    ${CMAKE_SOURCE_DIR}/src/src/usvfssnapshot.cpp
     ${CMAKE_SOURCE_DIR}/src/src/fluorinepaths.cpp
     ${CMAKE_SOURCE_DIR}/src/src/fluorineconfig.cpp
     ${CMAKE_SOURCE_DIR}/src/src/vfs/vfscatalog.cpp
@@ -1425,6 +1551,28 @@ if(TARGET mo2::bsa_ffi)
     target_compile_definitions(benchmark_vfs_cache_reuse PRIVATE FLUORINE_HAS_BSA_FFI=1)
 endif()
 add_dependencies(fluorine-tests benchmark_vfs_cache_reuse)
+
+add_executable(benchmark_vfs_mount_pipeline EXCLUDE_FROM_ALL
+    benchmark_vfs_mount_pipeline.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/fluorinepaths.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/fluorineconfig.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/vfs/vfscatalog.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/vfs/vfstree.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/vfs/runtimeindex.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/vfs/inodetable.cpp
+    ${CMAKE_SOURCE_DIR}/src/src/vfs/vfsindex.cpp)
+set_target_properties(benchmark_vfs_mount_pipeline PROPERTIES
+    AUTOMOC OFF CXX_STANDARD 23 CXX_STANDARD_REQUIRED ON)
+target_include_directories(benchmark_vfs_mount_pipeline PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/src
+    ${CMAKE_SOURCE_DIR}/libs/uibase/include)
+target_link_libraries(benchmark_vfs_mount_pipeline PRIVATE
+    Qt6::Core SQLite::SQLite3 BLAKE3::blake3 utf8proc mo2::uibase)
+if(TARGET mo2::bsa_ffi)
+    target_link_libraries(benchmark_vfs_mount_pipeline PRIVATE mo2::bsa_ffi)
+    target_compile_definitions(benchmark_vfs_mount_pipeline PRIVATE FLUORINE_HAS_BSA_FFI=1)
+endif()
+add_dependencies(fluorine-tests benchmark_vfs_mount_pipeline)
 
 foreach(regression IN ITEMS moddirectorydiscovery)
     add_executable(test_${regression} EXCLUDE_FROM_ALL test_${regression}.cpp)
